@@ -90,6 +90,8 @@ private:
                                       std::vector<LangError> &errors);
   void validateRates(const ASTNode &tree);
   void validateConstraints(const ASTNode &tree);
+  void validateStateConstraints(const std::shared_ptr<DeclarationNode> &state,
+                                ScopeStack scope, const ASTNode &tree);
 
   void sortDiagnostics();
 

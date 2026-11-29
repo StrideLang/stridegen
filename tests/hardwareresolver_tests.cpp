@@ -28,6 +28,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <set>
 
 using namespace strd;
 
@@ -90,7 +92,8 @@ TEST(HardwareResolver, UnoResolvesBoardDeviceCore) {
   // From the board.
   EXPECT_EQ(uno->entryString("pins", "LED", "port"), "PortB");
   EXPECT_EQ(uno->entryInt("pins", "LED", "bit"), 5);
-  EXPECT_EQ(uno->entryInt("pins", "A3", "adc"), 3);
+  // The ADC channel comes from the device's pinFeatures.
+  EXPECT_EQ(uno->boardPin("A3")->adc.value_or(-1), 3);
   EXPECT_EQ(uno->entry("pins", "D20"), nullptr);
   auto avrdude = uno->defaultFlasher();
   ASSERT_TRUE(avrdude.has_value());
@@ -181,7 +184,7 @@ TEST(HardwareResolver, NamedEntryMergesWithEntryBelow) {
              "hardwareBoard Base { platform: P overlays: none pins: [\n"
              "  pin D1 { port: \"B\" bit: 1 },\n"
              "  pin LED { port: \"B\" bit: 5 label: \"L\" },\n"
-             "  adcPin A0 { port: \"C\" bit: 0 adc: 0 }\n"
+             "  adcPin A0 { port: \"C\" bit: 0 number: 14 }\n"
              "] }\n");
   root.write("platforms/P/boards/Clone.stride",
              "hardwareBoard Clone { platform: P overlays: Base pins: [\n"
@@ -200,10 +203,10 @@ TEST(HardwareResolver, NamedEntryMergesWithEntryBelow) {
   EXPECT_EQ(clone->entryString("pins", "LED", "port"), "D");
   EXPECT_EQ(clone->entryInt("pins", "LED", "bit"), 2);
   EXPECT_EQ(clone->entryString("pins", "LED", "label"), "L");
-  // Same name, another type: replaced, so the base's adc is gone.
+  // Same name, another type: replaced, so the base's number is gone.
   EXPECT_EQ(clone->entry("pins", "A0")->getEntityType(), "pin");
   EXPECT_EQ(clone->entryInt("pins", "A0", "bit"), 1);
-  EXPECT_FALSE(clone->entryInt("pins", "A0", "adc").has_value());
+  EXPECT_FALSE(clone->entryInt("pins", "A0", "number").has_value());
 }
 
 TEST(HardwareResolver, FlashersMergeAcrossDeviceAndBoard) {
@@ -269,6 +272,114 @@ TEST(HardwareResolver, LowerLayerCannotOverlayHigherLayer) {
   EXPECT_NE(error.find("cannot overlay"), std::string::npos);
 }
 
+// Platforms ------------------------------------------------------------------
+
+// A board and its device don't name a platform, and are found whichever
+// platform the program uses, or with none.
+TEST(HardwareResolver, BoardIsFoundOutsideTheUsedPlatform) {
+  ScratchRoot root;
+  std::filesystem::create_directories(root.path() + "/platforms/Q/boards");
+  root.write("platforms/P/devices/D.stride", "device D { overlays: none }\n");
+  root.write("platforms/Q/boards/B.stride", "hardwareBoard B { overlays: D }\n");
+  HardwareResolver resolver(root.path());
+  for (const std::string platform : {"", "P", "Q", "Other"}) {
+    std::string error;
+    auto hw = resolver.resolve(platform, "B", &error);
+    ASSERT_TRUE(hw.has_value()) << platform << ": " << error;
+    EXPECT_TRUE(hw->hasLayer("D"));
+  }
+}
+
+// The used platform's file wins; between two others the name is ambiguous.
+TEST(HardwareResolver, NameInTwoOtherPlatformsIsAmbiguous) {
+  ScratchRoot root;
+  std::filesystem::create_directories(root.path() + "/platforms/Q/devices");
+  root.write("platforms/P/devices/D.stride", "device D { clock: 1 }\n");
+  root.write("platforms/Q/devices/D.stride", "device D { clock: 2 }\n");
+  HardwareResolver resolver(root.path());
+
+  auto fromQ = resolver.resolve("Q", "D");
+  ASSERT_TRUE(fromQ.has_value());
+  EXPECT_EQ(fromQ->intProperty("clock"), 2);
+
+  std::string error;
+  EXPECT_FALSE(resolver.resolve("", "D", &error).has_value());
+  EXPECT_NE(error.find("more than one place"), std::string::npos) << error;
+  EXPECT_NE(error.find("platforms/P/devices/D.stride"), std::string::npos);
+  EXPECT_NE(error.find("platforms/Q/devices/D.stride"), std::string::npos);
+}
+
+// hardware/<family>/ is searched before the older platforms/<P>/ layout, and
+// a name two families declare is ambiguous.
+TEST(HardwareResolver, HardwareFamiliesComeFirst) {
+  ScratchRoot root;
+  for (const char *dir : {"/hardware/chips/devices", "/hardware/kit/boards",
+                          "/hardware/arch/cores", "/hardware/other/cores"}) {
+    std::filesystem::create_directories(root.path() + dir);
+  }
+  root.write("hardware/arch/cores/Core.stride", "core Core { overlays: none }\n");
+  root.write("hardware/chips/devices/D.stride",
+             "device D { overlays: Core clock: 1 }\n");
+  root.write("platforms/P/devices/D.stride", "device D { clock: 2 }\n");
+  root.write("hardware/kit/boards/B.stride", "hardwareBoard B { overlays: D }\n");
+  HardwareResolver resolver(root.path());
+  std::string error;
+  auto hw = resolver.resolve("P", "B", &error);
+  ASSERT_TRUE(hw.has_value()) << error;
+  EXPECT_EQ(hw->intProperty("clock"), 1);
+  EXPECT_TRUE(hw->hasLayer("Core"));
+
+  root.write("hardware/other/cores/Core.stride",
+             "core Core { overlays: none }\n");
+  EXPECT_FALSE(resolver.resolve("P", "B", &error).has_value());
+  EXPECT_NE(error.find("hardware/arch/cores/Core.stride"), std::string::npos)
+      << error;
+  EXPECT_NE(error.find("hardware/other/cores/Core.stride"), std::string::npos)
+      << error;
+}
+
+// The platforms that run a board are the ones listing a layer of its chain.
+TEST(HardwareResolver, PlatformsSupportingReadsSupportedDevices) {
+  ScratchRoot root;
+  std::filesystem::create_directories(root.path() + "/platforms/Q");
+  std::filesystem::create_directories(root.path() + "/platforms/R");
+  root.write("platforms/P/devices/Family.stride",
+             "device Family { overlays: none }\n");
+  root.write("platforms/P/devices/Chip.stride",
+             "device Chip { overlays: Family }\n");
+  root.write("platforms/P/boards/B.stride",
+             "hardwareBoard B { overlays: Chip }\n");
+  root.write("platforms/P/Platform.stride",
+             "platform P { framework: \"P\" supportedDevices: [Chip] }\n");
+  root.write("platforms/Q/Platform.stride",
+             "platform Q { framework: \"Q\" defaultDevice: Chip }\n");
+  root.write("platforms/R/Platform.stride",
+             "platform R { framework: \"R\" supportedDevices: [Other] }\n");
+  HardwareResolver resolver(root.path());
+  auto hw = resolver.resolve("", "B");
+  ASSERT_TRUE(hw.has_value());
+  EXPECT_EQ(resolver.platformsSupporting(*hw),
+            (std::vector<std::string>{"P", "Q"}));
+}
+
+// Every stock board runs on exactly one platform.
+TEST(HardwareResolver, StockBoardsHaveOnePlatform) {
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  const std::map<std::string, std::string> expected = {
+      {"ArduinoUno", "AVR"},          {"ArduinoMega2560", "AVR"},
+      {"RaspberryPiPico", "Pico"},    {"RaspberryPiPico2", "Pico"},
+      {"STM32F4Discovery", "STM32F4"}, {"STM32F746GDiscovery", "STM32F7"},
+      {"NucleoF767ZI", "STM32F7"},    {"SaturnM7", "STM32F7"}};
+  for (const auto &[board, platform] : expected) {
+    std::string error;
+    auto hw = resolver.resolve("", board, &error);
+    ASSERT_TRUE(hw.has_value()) << board << ": " << error;
+    EXPECT_EQ(resolver.platformsSupporting(*hw),
+              (std::vector<std::string>{platform}))
+        << board;
+  }
+}
+
 // GPIO -----------------------------------------------------------------------
 
 namespace {
@@ -314,7 +425,7 @@ device Stm32Like {
             width: 32
             output: 1207959572 input: 1207959568
             outputSet: 1207959576 outputClear: 1207959576 setShift: 0 clearShift: 16
-            enable: { register: 1073876020 bit: 17 }
+            clockGate: { register: 1073876020 bit: 17 }
             fields: [
                 gpioField Mode { option: _PinModes register: 1207959552 bitsPerPin: 2
                                  options: [PinInput, PinOutput, PinFunction, PinAnalog] codes: [0, 1, 2, 3] },
@@ -687,7 +798,9 @@ hardwareBoard BlinkRig {
   ASSERT_TRUE(blinkRig.has_value()) << error;
   EXPECT_EQ(blinkRig->chain().size(), 4u);
   EXPECT_TRUE(blinkRig->hasLayer("ArduinoUno"));
-  EXPECT_EQ(blinkRig->stringProperty("platform"), "AVR");
+  // The rig names no platform; AVR runs it because it lists ATmega328P.
+  EXPECT_EQ(resolver.platformsSupporting(*blinkRig),
+            (std::vector<std::string>{"AVR"}));
   EXPECT_TRUE(blinkRig->boardPin("D2").has_value());
 
   auto rig = resolver.resolve("AVR", "Rig", &error);
@@ -757,4 +870,158 @@ TEST(HardwareResolver, GpioMega2560) {
   EXPECT_EQ(mega->boardPin("LED")->port, "PortB");
   EXPECT_EQ(mega->boardPin("LED")->bit, 7);
   EXPECT_EQ(mega->boardPin("A15")->port, "PortK");
+  EXPECT_EQ(mega->boardPin("A15")->adc.value_or(-1), 15);
+}
+
+// ADC and DAC channels are the chip's: boards only name the pins.
+TEST(HardwareResolver, AnalogChannelsComeFromTheDevice) {
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  std::string error;
+
+  // The family gives PA4 its ADC input, the chip adds its DAC output.
+  auto disco = resolver.resolve("STM32F4", "STM32F4Discovery", &error);
+  ASSERT_TRUE(disco.has_value()) << error;
+  auto pa4 = disco->boardPin("PA4");
+  ASSERT_TRUE(pa4.has_value());
+  EXPECT_EQ(pa4->adc.value_or(-1), 4);
+  EXPECT_EQ(pa4->dac.value_or(-1), 1);
+  EXPECT_EQ(disco->boardPin("PC5")->adc.value_or(-1), 15);
+  EXPECT_FALSE(disco->boardPin("PA0")->dac.has_value());
+  // Any label of the chip pin has them: BUTTON is PA0.
+  EXPECT_EQ(disco->boardPin("BUTTON")->adc.value_or(-1), 0);
+  auto led = disco->boardPin("LED");
+  ASSERT_TRUE(led.has_value());
+  EXPECT_FALSE(led->adc.has_value());
+  EXPECT_FALSE(led->dac.has_value());
+
+  auto f746 = resolver.resolve("STM32F7", "STM32F746GDiscovery", &error);
+  ASSERT_TRUE(f746.has_value()) << error;
+  auto a0 = f746->boardPin("A0");
+  ASSERT_TRUE(a0.has_value());
+  EXPECT_EQ(a0->adc.value_or(-1), 0);
+  // A plain channel number belongs to the device's first ADC.
+  EXPECT_EQ(a0->adcUnit, "ADC1");
+  // A1 is PF10, which only ADC3 reaches, as its IN8.
+  auto a1 = f746->boardPin("A1");
+  ASSERT_TRUE(a1.has_value());
+  EXPECT_EQ(a1->adc.value_or(-1), 8);
+  EXPECT_EQ(a1->adcUnit, "ADC3");
+  EXPECT_TRUE(contains(f746->supportedValues(*a1, "_PinModes"), "PinAnalog"));
+  EXPECT_EQ(disco->boardPin("PA4")->dacUnit, "DAC");
+
+  auto nucleo = resolver.resolve("STM32F7", "NucleoF767ZI", &error);
+  ASSERT_TRUE(nucleo.has_value()) << error;
+  EXPECT_EQ(nucleo->boardPin("PA5")->dac.value_or(-1), 2);
+
+  for (const char *board : {"RaspberryPiPico", "RaspberryPiPico2"}) {
+    auto pico = resolver.resolve("Pico", board, &error);
+    ASSERT_TRUE(pico.has_value()) << error;
+    auto gp26 = pico->boardPin("GP26");
+    ASSERT_TRUE(gp26.has_value()) << board;
+    EXPECT_EQ(gp26->adc.value_or(-1), 0) << board;
+    EXPECT_EQ(pico->boardPin("GP28")->adc.value_or(-1), 2) << board;
+    EXPECT_TRUE(contains(pico->supportedValues(*gp26, "_PinModes"), "PinAnalog"))
+        << board;
+    auto gp2 = pico->boardPin("GP2");
+    ASSERT_TRUE(gp2.has_value()) << board;
+    EXPECT_FALSE(contains(pico->supportedValues(*gp2, "_PinModes"), "PinAnalog"))
+        << board;
+  }
+}
+
+// Every board, device and core in strideroot uses only keys its types declare.
+TEST(HardwareResolver, StriderootHardwareMatchesTheSchema) {
+  const std::string strideroot = ASTFunctions::getDefaultStrideRoot();
+  HardwareResolver resolver(strideroot);
+  namespace fs = std::filesystem;
+  // Layers name no platform, so each is resolved with none.
+  std::vector<std::string> layers;
+  for (const auto &group : resolver.libraryFolders("")) {
+    for (const auto &folder : group) {
+      for (const char *kind : {"boards", "devices", "cores"}) {
+        const auto dir = fs::path(folder) / kind;
+        if (!fs::is_directory(dir)) {
+          continue;
+        }
+        for (const auto &file : fs::directory_iterator(dir)) {
+          if (file.path().extension() == ".stride") {
+            layers.push_back(file.path().stem().string());
+          }
+        }
+      }
+    }
+  }
+  ASSERT_GT(layers.size(), 10u);
+  // A file below several layers is checked with each; report it once.
+  std::set<std::string> problems;
+  for (const auto &name : layers) {
+    std::string error;
+    auto hardware = resolver.resolve("", name, &error);
+    if (!hardware) {
+      problems.insert(name + ": " + error);
+      continue;
+    }
+    for (const auto &e : resolver.checkHardware(*hardware)) {
+      problems.insert(e.file + ":" + std::to_string(e.line) + ": " + e.message);
+    }
+  }
+  for (const auto &problem : problems) {
+    ADD_FAILURE() << problem;
+  }
+}
+
+TEST(HardwareResolver, UnknownHardwareKeysAreErrors) {
+  ScratchRoot project;
+  project.write("Rig.stride", R"(
+hardwareBoard Rig {
+    overlays: STM32F407VG
+    pins: [
+        pin A0 { port: GPIOA bit: 0 analog: 0 },
+        adcPin A1 { port: GPIOA bit: 1 }
+    ]
+    consol: { peripheral: USART2 }
+}
+)");
+  project.write("Chip.stride", R"(
+device Chip {
+    overlays: STM32F4xx
+    pinFeatures: [
+        pinFeatures PA1 { port: GPIOA bit: 1 adc: { unit: ADC3 channel: 1 } },
+        pinFeatures PA2 { port: GPIOA bit: 2 adc: { unit: ADC1 chanel: 2 } },
+        pinFeatures PA3 { port: GPIOA bit: 3 dac: { unit: ADC1 channel: 1 } }
+    ]
+}
+)");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(project.path());
+  std::string error;
+
+  auto rig = resolver.resolve("STM32F4", "Rig", &error);
+  ASSERT_TRUE(rig.has_value()) << error;
+  auto errors = resolver.checkHardware(*rig);
+  for (const auto &e : errors) {
+    std::cout << "  " << e.file << ":" << e.line << ": " << e.message << "\n";
+  }
+  EXPECT_TRUE(anyContains(errors, "pin 'A0' has no property 'analog'",
+                          "pin takes bit, caution, cautionNote, number, "
+                          "packagePin, port, reservedBy"));
+  EXPECT_TRUE(anyContains(errors, "unknown hardware entry type 'adcPin'"));
+  EXPECT_TRUE(anyContains(errors, "has no property 'consol'"));
+  for (const auto &e : errors) {
+    if (e.message.find("analog") != std::string::npos) {
+      EXPECT_NE(e.file.find("Rig.stride"), std::string::npos);
+      EXPECT_EQ(e.line, 5);
+    }
+  }
+  EXPECT_EQ(errors.size(), 3u) << ::testing::PrintToString(messages(errors));
+
+  // The F4 family has ADC1 only; its DAC comes with the F407.
+  auto chip = resolver.resolve("STM32F4", "Chip", &error);
+  ASSERT_TRUE(chip.has_value()) << error;
+  errors = resolver.checkHardware(*chip);
+  EXPECT_TRUE(anyContains(errors, "'PA1' adc unit 'ADC3'", "(ADC1)"));
+  EXPECT_TRUE(anyContains(errors, "'PA2' adc has no key 'chanel'"));
+  EXPECT_TRUE(anyContains(errors, "'PA2' adc needs a channel number"));
+  EXPECT_TRUE(anyContains(errors, "'PA3' dac unit 'ADC1'", "declares none"));
+  EXPECT_EQ(errors.size(), 4u) << ::testing::PrintToString(messages(errors));
 }

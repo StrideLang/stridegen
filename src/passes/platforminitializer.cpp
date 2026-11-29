@@ -19,6 +19,7 @@
 #include "stride/utils/astquery.h"
 #include "stride/utils/featureresolver.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -52,16 +53,19 @@ void PlatformInitializer::initializeSystemAndPolicies() {
   }
 
   if (!systems.empty()) {
-    auto platformDir = std::filesystem::path(m_ctx.striderootDir) /
-                       "platforms" / systems.front()->platformName();
-    for (const char *sub : {"boards", "devices", "cores"}) {
-      if (std::filesystem::is_directory(platformDir / sub)) {
-        includePaths.push_back((platformDir / sub).generic_string());
+    // Hardware files don't belong to a platform, so a rig may import any
+    // board, device or core, from the folders the resolver searches.
+    HardwareResolver resolver(m_ctx.striderootDir);
+    for (const auto &group :
+         resolver.libraryFolders(systems.front()->platformName())) {
+      for (const auto &folder : group) {
+        for (const char *sub : {"boards", "devices", "cores"}) {
+          const auto dir = std::filesystem::path(folder) / sub;
+          if (std::filesystem::is_directory(dir)) {
+            includePaths.push_back(dir.generic_string());
+          }
+        }
       }
-    }
-    auto cores = std::filesystem::path(m_ctx.striderootDir) / "cores";
-    if (std::filesystem::is_directory(cores)) {
-      includePaths.push_back(cores.generic_string());
     }
   }
 
@@ -162,7 +166,67 @@ PlatformInitializer::ensureHardwareResolved() {
   m_ctx.resolvedHardware = hardwareResolver.resolve(
       systemNode->platformName(), systemNode->hwPlatforms().front(),
       &m_ctx.hardwareResolveError);
+  // The hardware files are read by name, not through the validator, so a
+  // misspelled or unknown key would otherwise be dropped without a word.
+  if (m_ctx.resolvedHardware) {
+    for (const auto &error :
+         hardwareResolver.checkHardware(*m_ctx.resolvedHardware)) {
+      m_ctx.addError(LangError::InvalidHardware, error.file, error.line,
+                     {error.message});
+    }
+    checkPlatformSupportsHardware(hardwareResolver, *systemNode,
+                                  *m_ctx.resolvedHardware);
+  }
   return m_ctx.resolvedHardware;
+}
+
+// `use AVR ... on BlinkRigSTM32F4Discovery` builds a board on a platform that
+// can't run its chip. The board doesn't say which platform it is for, so the
+// check asks the platforms: it fails when others list the board's device in
+// supportedDevices and the used one doesn't. A platform with no Platform.stride
+// or no device list (JIT, a test root), and a device no platform lists (a
+// project's own chip), are left alone.
+void PlatformInitializer::checkPlatformSupportsHardware(
+    const HardwareResolver &resolver, const SystemNode &systemNode,
+    const ResolvedHardware &hardware) {
+  const std::string usedPlatform = systemNode.platformName();
+  const auto supporting = resolver.platformsSupporting(hardware);
+  if (supporting.empty() ||
+      std::find(supporting.begin(), supporting.end(), usedPlatform) !=
+          supporting.end()) {
+    return;
+  }
+  const std::string platformFile = m_ctx.striderootDir + "/platforms/" +
+                                   usedPlatform + "/Platform.stride";
+  if (!std::filesystem::exists(platformFile)) {
+    return;
+  }
+  bool listsDevices = false;
+  if (auto tree = AST::parseFile(platformFile.c_str(), nullptr)) {
+    for (const auto &child : tree->getChildren()) {
+      if (child && child->getNodeType() == AST::Declaration &&
+          std::static_pointer_cast<DeclarationNode>(child)->getEntityType() ==
+              "platform") {
+        listsDevices = std::static_pointer_cast<DeclarationNode>(child)
+                           ->getPropertyValue("supportedDevices") != nullptr;
+        break;
+      }
+    }
+  }
+  if (!listsDevices) {
+    return;
+  }
+  std::string device = hardware.layerName(HardwareKind::Device);
+  std::string list;
+  for (const auto &platform : supporting) {
+    list += (list.empty() ? "" : ", ") + platform;
+  }
+  m_ctx.addError(LangError::InvalidHardware, systemNode.getFilename(),
+                 systemNode.getLine(),
+                 {"platform '" + usedPlatform + "' does not support '" +
+                  hardware.name() + "'" +
+                  (device.empty() ? "" : " (device '" + device + "')") +
+                  "; platforms that do: " + list});
 }
 
 void PlatformInitializer::declarePlatformConstants() {

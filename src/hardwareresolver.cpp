@@ -26,7 +26,10 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 
 namespace strd {
@@ -180,6 +183,35 @@ PinRoute routeFrom(const std::shared_ptr<DeclarationNode> &decl) {
   route.select = intOf(decl->getPropertyValue("select"));
   route.reg = intOf(decl->getPropertyValue("register"));
   return route;
+}
+
+// The first of the device's peripherals of a kind (adc, dac), or "".
+std::string firstPeripheralOf(const std::vector<Peripheral> &peripherals,
+                              const std::string &kind) {
+  for (const auto &p : peripherals) {
+    if (p.kind == kind) {
+      return p.name;
+    }
+  }
+  return {};
+}
+
+// A pinFeatures adc: or dac: value. `adc: 4` is channel 4 of the device's
+// first adc peripheral (ADC1 on STM32); `adc: { unit: ADC3 channel: 4 }`
+// names the unit, for a channel that only another unit reaches.
+void readChannel(const ASTNode &value, const std::string &kind,
+                 const std::vector<Peripheral> &peripherals,
+                 std::optional<int64_t> &channel, std::string &unit) {
+  if (auto number = intOf(value)) {
+    channel = number;
+    unit = firstPeripheralOf(peripherals, kind);
+  } else if (ASTQuery::asAnonymousRecord(value)) {
+    channel = intOf(ASTQuery::recordValue(value, "channel"));
+    unit = optionName(ASTQuery::recordValue(value, "unit"));
+    if (unit.empty()) {
+      unit = firstPeripheralOf(peripherals, kind);
+    }
+  }
 }
 
 const std::vector<std::pair<std::string, std::string>> &optionKeys() {
@@ -778,7 +810,7 @@ std::vector<Peripheral> ResolvedHardware::peripherals() const {
     p.base = intOf(decl->getCompilerProperty("_at"));
     p.ip = ASTQuery::valueText(decl->getPropertyValue("ip"));
     p.bus = ASTQuery::valueText(decl->getPropertyValue("bus"));
-    if (auto enable = decl->getPropertyValue("enable")) {
+    if (auto enable = decl->getPropertyValue("clockGate")) {
       p.enableRegister = intOf(ASTQuery::recordValue(enable, "register"));
       p.enableBit = static_cast<int>(
           intOf(ASTQuery::recordValue(enable, "bit")).value_or(0));
@@ -914,7 +946,7 @@ void ResolvedHardware::ensureGpioCache() const {
     port.directionClear = portAddress("directionClear");
     port.setShift = static_cast<int>(intOf(value("setShift")).value_or(0));
     port.clearShift = static_cast<int>(intOf(value("clearShift")).value_or(0));
-    if (auto enable = value("enable")) {
+    if (auto enable = value("clockGate")) {
       port.enableRegister = intOf(ASTQuery::recordValue(enable, "register"));
       port.enableBit =
           static_cast<int>(intOf(ASTQuery::recordValue(enable, "bit"))
@@ -966,6 +998,8 @@ void ResolvedHardware::ensureGpioCache() const {
     }
   }
 
+  const std::vector<Peripheral> devicePeripherals = peripherals();
+
   std::vector<PinRoute> anyRoutes;
   for (const auto &routeItem :
        listItems(ASTQuery::recordValue(property("gpio"), "anyPinRoutes"))) {
@@ -991,7 +1025,6 @@ void ResolvedHardware::ensureGpioCache() const {
     if (package && package->getNodeType() == AST::String) {
       pin.package = ASTQuery::valueText(package);
     }
-    pin.analog = intOf(decl->getPropertyValue("adc"));
     auto feature = features.find({pin.port, pin.bit});
     if (feature != features.end()) {
       auto f = feature->second;
@@ -1003,9 +1036,10 @@ void ResolvedHardware::ensureGpioCache() const {
           pin.interruptVector = ASTQuery::valueText(vecProp);
         }
       }
-      if (auto analog = intOf(f->getPropertyValue("analog"))) {
-        pin.analog = analog;
-      }
+      readChannel(f->getPropertyValue("adc"), "adc", devicePeripherals,
+                  pin.adc, pin.adcUnit);
+      readChannel(f->getPropertyValue("dac"), "dac", devicePeripherals,
+                  pin.dac, pin.dacUnit);
       for (const auto &routeItem : listItems(f->getPropertyValue("routes"))) {
         if (auto routeDecl = asDeclaration(routeItem)) {
           pin.routes.push_back(routeFrom(routeDecl));
@@ -1182,7 +1216,7 @@ ResolvedHardware::supportedValues(const BoardPin &pin,
     for (const auto &mode : pin.modes) {
       add(mode);
     }
-    if (pin.analog) {
+    if (pin.adc || pin.dac) {
       add("PinAnalog");
     }
     if (!pin.routes.empty()) {
@@ -1234,9 +1268,104 @@ ResolvedHardware::supportedValues(const BoardPin &pin,
 HardwareResolver::HardwareResolver(std::string strideroot)
     : m_strideroot(std::move(strideroot)) {}
 
+namespace {
+
+std::vector<std::string> subdirectoryNames(const std::filesystem::path &root) {
+  std::vector<std::string> names;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(root, ec)) {
+    return names;
+  }
+  for (const auto &entry : std::filesystem::directory_iterator(root, ec)) {
+    if (entry.is_directory(ec)) {
+      names.push_back(entry.path().filename().generic_string());
+    }
+  }
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
+} // namespace
+
+std::vector<std::string> HardwareResolver::platformNames() const {
+  return subdirectoryNames(std::filesystem::path(m_strideroot) / "platforms");
+}
+
+std::vector<std::string> HardwareResolver::hardwareFamilies() const {
+  return subdirectoryNames(std::filesystem::path(m_strideroot) / "hardware");
+}
+
+std::vector<std::vector<std::string>>
+HardwareResolver::libraryFolders(const std::string &platformName) const {
+  std::vector<std::vector<std::string>> groups;
+  std::vector<std::string> families;
+  for (const auto &family : hardwareFamilies()) {
+    families.push_back(m_strideroot + "/hardware/" + family);
+  }
+  groups.push_back(families);
+  // Before hardware/ existed, boards, devices and cores sat in the folder of
+  // the platform that ran them, with shared cores in strideroot/cores. A root
+  // or component laid out that way still works, in its old order.
+  if (!platformName.empty()) {
+    groups.push_back({m_strideroot + "/platforms/" + platformName});
+  }
+  groups.push_back({m_strideroot});
+  std::vector<std::string> others;
+  for (const auto &platform : platformNames()) {
+    if (platform != platformName) {
+      others.push_back(m_strideroot + "/platforms/" + platform);
+    }
+  }
+  groups.push_back(others);
+  return groups;
+}
+
+std::vector<std::string>
+HardwareResolver::platformsSupporting(const ResolvedHardware &hardware) const {
+  std::vector<std::string> platforms;
+  for (const auto &platformName : platformNames()) {
+    const std::string path =
+        m_strideroot + "/platforms/" + platformName + "/Platform.stride";
+    if (!std::filesystem::exists(path)) {
+      continue;
+    }
+    auto tree = AST::parseFile(path.c_str(), nullptr);
+    if (!tree) {
+      continue;
+    }
+    for (const auto &child : tree->getChildren()) {
+      if (!child || child->getNodeType() != AST::Declaration) {
+        continue;
+      }
+      auto decl = std::static_pointer_cast<DeclarationNode>(child);
+      if (decl->getEntityType() != "platform") {
+        continue;
+      }
+      std::vector<std::string> devices;
+      if (auto list = decl->getPropertyValue("supportedDevices");
+          list && list->getNodeType() == AST::List) {
+        for (const auto &item : list->getChildren()) {
+          devices.push_back(ASTQuery::valueText(item));
+        }
+      }
+      devices.push_back(
+          ASTQuery::valueText(decl->getPropertyValue("defaultDevice")));
+      if (std::any_of(devices.begin(), devices.end(),
+                      [&](const std::string &device) {
+                        return !device.empty() && hardware.hasLayer(device);
+                      })) {
+        platforms.push_back(platformName);
+      }
+      break;
+    }
+  }
+  return platforms;
+}
+
 std::optional<HardwareLayer>
 HardwareResolver::findLayer(const std::string &platformName,
-                            const std::string &name) const {
+                            const std::string &name,
+                            std::string *error) const {
   if (name.empty()) {
     return std::nullopt;
   }
@@ -1274,23 +1403,46 @@ HardwareResolver::findLayer(const std::string &platformName,
     }
   }
 
-  if (!platformName.empty()) {
-    const std::string platformDir = m_strideroot + "/platforms/" + platformName;
-    if (auto layer = tryFile(platformDir + "/boards/" + name + ".stride",
+  auto tryFolder =
+      [&](const std::string &folder) -> std::optional<HardwareLayer> {
+    if (auto layer = tryFile(folder + "/boards/" + name + ".stride",
                              {HardwareKind::Board})) {
       return layer;
     }
-    if (auto layer = tryFile(platformDir + "/devices/" + name + ".stride",
+    if (auto layer = tryFile(folder + "/devices/" + name + ".stride",
                              {HardwareKind::Device})) {
       return layer;
     }
-    if (auto layer = tryFile(platformDir + "/cores/" + name + ".stride",
-                             {HardwareKind::Core})) {
-      return layer;
+    return tryFile(folder + "/cores/" + name + ".stride",
+                   {HardwareKind::Core});
+  };
+
+  // A board or device doesn't belong to the platform a program `use`s: the
+  // platforms that run it list its device in supportedDevices
+  // (platformsSupporting). Within a group of folders a name must be unique.
+  for (const auto &group : libraryFolders(platformName)) {
+    std::vector<HardwareLayer> found;
+    for (const auto &folder : group) {
+      if (auto layer = tryFolder(folder)) {
+        found.push_back(*layer);
+      }
+    }
+    if (found.size() > 1) {
+      if (error) {
+        std::string message =
+            "'" + name + "' is declared in more than one place:";
+        for (const auto &layer : found) {
+          message += " " + layer.path;
+        }
+        *error = message;
+      }
+      return std::nullopt;
+    }
+    if (!found.empty()) {
+      return found.front();
     }
   }
-  return tryFile(m_strideroot + "/cores/" + name + ".stride",
-                 {HardwareKind::Core});
+  return std::nullopt;
 }
 
 std::optional<ResolvedHardware>
@@ -1307,10 +1459,13 @@ HardwareResolver::resolve(const std::string &platformName,
       }
       return std::nullopt;
     }
-    auto layer = findLayer(platformName, currentName);
+    std::string lookupError;
+    auto layer = findLayer(platformName, currentName, &lookupError);
     if (!layer) {
       std::string message =
-          "unknown board, device or core '" + currentName + "'";
+          lookupError.empty()
+              ? "unknown board, device or core '" + currentName + "'"
+              : lookupError;
       if (!reverseChain.empty()) {
         message += " (overlaid by " +
                    std::string(hardwareKindName(reverseChain.back().kind)) +
@@ -1353,6 +1508,229 @@ HardwareResolver::resolve(const std::string &platformName,
     }
   }
   return resolved;
+}
+
+namespace {
+
+// The keys of the library's hardware types, by typeName, with the keys of the
+// types each inherits.
+class HardwareSchema {
+public:
+  static const HardwareSchema &forRoot(const std::string &strideroot) {
+    static std::mutex mutex;
+    static std::map<std::string, std::unique_ptr<HardwareSchema>> schemas;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto &schema = schemas[strideroot];
+    if (!schema) {
+      schema = std::make_unique<HardwareSchema>(strideroot);
+    }
+    return *schema;
+  }
+
+  explicit HardwareSchema(const std::string &strideroot) {
+    // Object has _Base; the others are what hardware files are written in.
+    static const char *files[] = {"Object", "Framework", "Gpio", "Peripheral",
+                                  "Flasher"};
+    std::map<std::string, std::shared_ptr<DeclarationNode>> bySymbol;
+    std::map<std::string, std::shared_ptr<DeclarationNode>> byTypeName;
+    for (const char *file : files) {
+      const std::string path =
+          strideroot + "/library/1.0/" + file + ".stride";
+      if (!std::filesystem::exists(path)) {
+        continue;
+      }
+      auto tree = AST::parseFile(path.c_str(), nullptr);
+      if (!tree) {
+        continue;
+      }
+      m_trees.push_back(tree);
+      for (const auto &child : tree->getChildren()) {
+        auto decl = asDeclaration(child);
+        if (!decl || decl->getEntityType() != "type") {
+          continue;
+        }
+        bySymbol[decl->getName()] = decl;
+        auto typeName = decl->getPropertyValue("typeName");
+        if (typeName && typeName->getNodeType() == AST::String) {
+          byTypeName[ASTQuery::valueText(typeName)] = decl;
+        }
+      }
+    }
+    std::function<void(const std::shared_ptr<DeclarationNode> &,
+                       std::set<std::string> &, std::set<const void *> &)>
+        collect = [&](const std::shared_ptr<DeclarationNode> &type,
+                      std::set<std::string> &keys,
+                      std::set<const void *> &seen) {
+          if (!type || !seen.insert(type.get()).second) {
+            return;
+          }
+          for (const auto &item : listItems(type->getPropertyValue("properties"))) {
+            if (auto property = asDeclaration(item)) {
+              auto name = ASTQuery::valueText(property->getPropertyValue("name"));
+              if (!name.empty()) {
+                keys.insert(name);
+              }
+            }
+          }
+          for (const auto &parent :
+               listItems(type->getPropertyValue("inherits"))) {
+            const std::string name = ASTQuery::valueText(parent);
+            auto it = bySymbol.find(name);
+            if (it == bySymbol.end()) {
+              it = byTypeName.find(name);
+              if (it == byTypeName.end()) {
+                continue;
+              }
+            }
+            collect(it->second, keys, seen);
+          }
+        };
+    for (const auto &[typeName, decl] : byTypeName) {
+      std::set<const void *> seen;
+      collect(decl, m_keys[typeName], seen);
+    }
+  }
+
+  // No library to check against (a strideroot holding only hardware files).
+  bool empty() const { return m_keys.empty(); }
+
+  // The keys a type takes, or nullptr when the library has no such type.
+  const std::set<std::string> *keys(const std::string &typeName) const {
+    auto it = m_keys.find(typeName);
+    return it == m_keys.end() ? nullptr : &it->second;
+  }
+
+private:
+  std::vector<ASTNode> m_trees;
+  std::map<std::string, std::set<std::string>> m_keys;
+};
+
+// "pin 'A0'", or "gpioCapabilities" for a typed record without a name.
+std::string describeEntry(const std::shared_ptr<DeclarationNode> &decl) {
+  if (ASTQuery::asAnonymousRecord(decl)) {
+    return decl->getEntityType();
+  }
+  return decl->getEntityType() + " '" + decl->getName() + "'";
+}
+
+void checkEntry(const HardwareSchema &schema,
+                const std::shared_ptr<DeclarationNode> &decl,
+                const std::string &file, std::vector<GpioError> &errors);
+
+// Checks the typed entries inside a value: a list's items, a nested record.
+void checkValue(const HardwareSchema &schema, const ASTNode &value,
+                const std::string &file, std::vector<GpioError> &errors) {
+  if (!value) {
+    return;
+  }
+  if (value->getNodeType() == AST::List) {
+    for (const auto &item : value->getChildren()) {
+      checkValue(schema, item, file, errors);
+    }
+  } else if (auto decl = asDeclaration(value)) {
+    checkEntry(schema, decl, file, errors);
+  }
+}
+
+void checkEntry(const HardwareSchema &schema,
+                const std::shared_ptr<DeclarationNode> &decl,
+                const std::string &file, std::vector<GpioError> &errors) {
+  const std::string &type = decl->getEntityType();
+  // An untyped `{ register: bit: }` record has no schema to check against.
+  const std::set<std::string> *keys = type.empty() ? nullptr : schema.keys(type);
+  if (!type.empty() && !keys) {
+    errors.push_back({file, decl->getLine(),
+                      "unknown hardware entry type '" + type + "' (" +
+                          describeEntry(decl) + ")"});
+  }
+  for (const auto &prop : decl->getProperties()) {
+    if (keys && !keys->count(prop->getName())) {
+      std::string message =
+          describeEntry(decl) + " has no property '" + prop->getName() + "'";
+      // Every type takes inherits and meta; they would only be noise here.
+      std::vector<std::string> own;
+      for (const auto &key : *keys) {
+        if (key != "inherits" && key != "meta") {
+          own.push_back(key);
+        }
+      }
+      if (own.size() <= 12) {
+        message += "; " + type + " takes " + joined(own);
+      }
+      errors.push_back({file, prop->getLine() > 0 ? prop->getLine()
+                                                  : decl->getLine(),
+                        message});
+    }
+    checkValue(schema, prop->getValue(), file, errors);
+  }
+}
+
+// adc: 4, or adc: { unit: ADC3 channel: 4 } where ADC3 is an adc peripheral.
+void checkChannel(const std::shared_ptr<DeclarationNode> &feature,
+                  const std::string &kind,
+                  const std::vector<Peripheral> &peripherals,
+                  std::vector<GpioError> &errors) {
+  auto value = feature->getPropertyValue(kind);
+  if (!value || value->getNodeType() == AST::None || intOf(value)) {
+    return;
+  }
+  const std::string where = "pinFeatures '" + feature->getName() + "' " + kind;
+  auto record = ASTQuery::asAnonymousRecord(value);
+  if (!record || !record->getEntityType().empty()) {
+    errors.push_back({feature->getFilename(), feature->getLine(),
+                      where + " must be a channel number or { unit: channel: }"});
+    return;
+  }
+  for (const auto &prop : record->getProperties()) {
+    if (prop->getName() != "unit" && prop->getName() != "channel") {
+      errors.push_back({feature->getFilename(), feature->getLine(),
+                        where + " has no key '" + prop->getName() +
+                            "'; it takes unit and channel"});
+    }
+  }
+  if (!intOf(record->getPropertyValue("channel"))) {
+    errors.push_back({feature->getFilename(), feature->getLine(),
+                      where + " needs a channel number"});
+  }
+  const std::string unit = optionName(record->getPropertyValue("unit"));
+  if (unit.empty()) {
+    return;
+  }
+  std::vector<std::string> units;
+  for (const auto &p : peripherals) {
+    if (p.kind == kind) {
+      units.push_back(p.name);
+    }
+  }
+  if (!contains(units, unit)) {
+    errors.push_back(
+        {feature->getFilename(), feature->getLine(),
+         where + " unit '" + unit + "' is not one of the device's " + kind +
+             " peripherals" +
+             (units.empty() ? std::string(" (it declares none)")
+                            : " (" + joined(units) + ")")});
+  }
+}
+
+} // namespace
+
+std::vector<GpioError>
+HardwareResolver::checkHardware(const ResolvedHardware &hardware) const {
+  std::vector<GpioError> errors;
+  const auto &schema = HardwareSchema::forRoot(m_strideroot);
+  for (const auto &layer : hardware.chain()) {
+    if (layer.declaration && !schema.empty()) {
+      checkEntry(schema, layer.declaration, layer.path, errors);
+    }
+  }
+  const auto peripherals = hardware.peripherals();
+  for (const auto &item : listItems(hardware.property("pinFeatures"))) {
+    if (auto feature = asDeclaration(item)) {
+      checkChannel(feature, "adc", peripherals, errors);
+      checkChannel(feature, "dac", peripherals, errors);
+    }
+  }
+  return errors;
 }
 
 void HardwareResolver::addSearchDirectory(const std::string &dir) {

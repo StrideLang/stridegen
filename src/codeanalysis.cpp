@@ -28,6 +28,7 @@
 #include "stride/parser/generatorrangenode.h"
 #include "stride/utils/astfunctions.h"
 #include "stride/utils/astquery.h"
+#include "stride/utils/astvalidation.h"
 #include "stride/utils/logger.h"
 
 #include <algorithm>
@@ -241,6 +242,28 @@ double resolveRateThroughOuterScopes(ASTNode resolvedEntity,
   return -1.0;
 }
 
+// Whether a member is a port's domain: a property _PortAttributes declares,
+// which the compiler sets from the entity connected to the port, that holds
+// a domain.
+bool isPortDomain(const ASTValidation::MemberAccessTypes &member,
+                  const ASTNode &tree) {
+  if (!member.property) {
+    return false;
+  }
+  auto attributes =
+      ASTQuery::findTypeDeclarationByName("_PortAttributes", {}, tree);
+  auto properties =
+      attributes ? attributes->getPropertyValue("properties") : nullptr;
+  if (!properties) {
+    return false;
+  }
+  const auto &declared = properties->getChildren();
+  return std::find(declared.begin(), declared.end(), member.property) !=
+             declared.end() &&
+         ASTValidation::memberTypesMatch(member.types, {"_DomainDefinition"},
+                                         {}, tree);
+}
+
 std::shared_ptr<DeclarationNode>
 resolveConnectionEntityInternal(const ASTNode &node,
                                 const ScopeStack &scopeStack,
@@ -287,9 +310,14 @@ resolveConnectionEntityInternal(const ASTNode &node,
     std::cerr << "Unexpected port entity domain" << std::endl;
     return nullptr;
   }
-  auto member = std::static_pointer_cast<MemberAccessNode>(entityDomain);
-  assert(member->getPropertyName() == "domain");
-  const std::string &portName = member->getEntity();
+  // Only a port's domain ties the entity to the connection. Any other member
+  // (OutputPort.size) is no domain: the validator reports it.
+  auto member = ASTValidation::resolveMemberAccess(
+      entityDomain, {{node, entities->getChildren()}}, tree);
+  if (!member.entity || !isPortDomain(member, tree)) {
+    return nullptr;
+  }
+  const std::string &portName = member.entity->getName();
 
   for (const auto &port : ports->getChildren()) {
     if (!port || port->getNodeType() != AST::Declaration) {
@@ -1472,7 +1500,17 @@ int CodeAnalysis::getTypeNumInputs(
     }
   } else if (entType == "buffer") {
     auto modeProp = entityDeclaration->getPropertyValue("mode");
-    if (modeProp && ASTQuery::getNodeName(modeProp) == "ModeTable") {
+    // The resolver folds Buffer::ModeTable (Buffer.stride) into its value,
+    // which keeps the constant it came from
+    auto modeOrigin =
+        modeProp ? modeProp->getCompilerProperty("resolvedFrom") : nullptr;
+    bool isTable =
+        modeProp && ASTQuery::getNodeName(modeProp) == "ModeTable";
+    if (modeOrigin && modeOrigin->getNodeType() == AST::Declaration) {
+      isTable = std::static_pointer_cast<DeclarationNode>(modeOrigin)
+                    ->getName() == "ModeTable";
+    }
+    if (isTable) {
       return ASTQuery::getEntityDeclaredSize(entityDeclaration, scope, tree,
                                              errors);
     }

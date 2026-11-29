@@ -26,8 +26,10 @@
 #include <chrono>
 #include <fstream>
 #include <map>
+#include <memory>
 #include "gtest/gtest.h"
 
+#include "stride/stridegen/codeanalysis.hpp"
 #include "stride/stridegen/coderesolver.hpp"
 #include "stride/stridegen/codevalidator.hpp"
 #include "stride/parser/platformnode.h"
@@ -676,3 +678,310 @@ TEST(CodeValidator, PioInstructionOverflowEnforcement) {
   EXPECT_TRUE(foundOverflow);
   std::remove(tempFile.c_str());
 }
+
+// Print and the math library work in each MCU framework's main domains: the
+// resources their modules need are ones those domains provide.
+TEST(CodeValidator, McuMainDomainsProvideSerialAndMath) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  for (const char *use : {"use AVR version 1.0 on ArduinoUno",
+                          "use Pico version 1.0 on RaspberryPiPico",
+                          "use STM32F4 version 1.0 on STM32F4Discovery",
+                          "use STM32F7 version 1.0 on NucleoF767ZI"}) {
+    std::string code = std::string(use) + R"(
+
+signal Angle { type: Real default: 0.5 }
+signal Loop { type: Real domain: PlatformLoopDomain default: 0.5 }
+string Line { maxSize: 8 domain: PlatformLoopDomain }
+"tick" >> PrintLn();
+Angle >> Sin() >> Angle;
+"loop" >> Line;
+Line >> PrintLn();
+Loop >> Sin() >> Loop;
+)";
+    std::string tempFile = "temp_validator_mcu_resources.stride";
+    {
+      std::ofstream out(tempFile);
+      out << code;
+    }
+    ASTNode tree = AST::parseFile(tempFile.c_str());
+    ASSERT_NE(tree, nullptr) << use;
+    ASTFunctions::preprocess(tree);
+    CodeResolver resolver(tree, strideroot);
+    resolver.process();
+    // The framework loaded: PrintLn and Sin resolved to its modules.
+    EXPECT_NE(ASTQuery::findDeclarationByName("PrintLn", {}, tree), nullptr)
+        << use;
+    CodeValidator validator(tree);
+    for (const auto &err : validator.getErrors()) {
+      EXPECT_NE(err.type, LangError::MissingDomainResource)
+          << use << ": " << err.getErrorText();
+    }
+    std::remove(tempFile.c_str());
+  }
+}
+
+namespace {
+
+// A JIT program resolved and validated. The tree outlives the validator.
+struct ValidatedProgram {
+  ASTNode tree;
+  std::unique_ptr<CodeValidator> validator;
+
+  ValidatedProgram(const std::string &code, const std::string &tempFile) {
+    {
+      std::ofstream out(tempFile);
+      out << code;
+    }
+    tree = AST::parseFile(tempFile.c_str());
+    std::remove(tempFile.c_str());
+    if (!tree) {
+      return;
+    }
+    tree->addChild(
+        std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+    ASTFunctions::preprocess(tree);
+    CodeResolver resolver(tree, ASTFunctions::getDefaultStrideRoot());
+    resolver.process();
+    validator = std::make_unique<CodeValidator>(tree);
+  }
+
+  std::vector<LangError> errorsOfType(LangError::ErrorType type) const {
+    std::vector<LangError> found;
+    for (const auto &error : validator->getErrors()) {
+      if (error.type == type) {
+        found.push_back(error);
+      }
+    }
+    return found;
+  }
+  std::string allErrors() const {
+    std::string text;
+    for (const auto &error : validator->getErrors()) {
+      text += error.getErrorText() + "\n";
+    }
+    return text;
+  }
+};
+
+const char *kScaleModule = R"(
+_domainDefinition AudioDom {
+    rate: 100
+}
+
+module Scale {
+    ports: [
+        mainInputPort InputPort { entity: Input }
+        mainOutputPort OutputPort { entity: Output }
+    ]
+    entities: [
+        signal Input { domain: InputDomain type: Real }
+        signal Output { domain: OutputPort.domain type: Real }
+        signal Gain { type: Real default: 2 }
+    ]
+    streams: [
+        Input * Gain >> Output;
+    ]
+}
+
+signal In { type: Real domain: AudioDom default: 0 }
+signal Out { type: Real domain: AudioDom default: 0 }
+In >> Scale() >> Out;
+)";
+
+std::string scaleModuleWith(const std::string &inputDomain) {
+  std::string code = kScaleModule;
+  code.replace(code.find("InputDomain"), std::string("InputDomain").size(),
+               inputDomain);
+  return code;
+}
+
+} // namespace
+
+// A port's domain (OutputPort.domain) is set where the module is called. Its
+// type comes from the port's type (_PortAttributes): any domain, so it's a
+// valid domain, and the module's reads aren't cross-domain.
+TEST(CodeValidator, PortDomainMemberTakesItsTypeFromThePortType) {
+  ValidatedProgram program(scaleModuleWith("OutputPort.domain"),
+                           "temp_validator_port_domain.stride");
+  ASSERT_NE(program.tree, nullptr);
+  EXPECT_TRUE(program.errorsOfType(LangError::InvalidPortType).empty())
+      << program.allErrors();
+  EXPECT_TRUE(program.errorsOfType(LangError::InvalidCrossDomainAccess).empty())
+      << program.allErrors();
+  EXPECT_TRUE(program.validator->isValid()) << program.allErrors();
+}
+
+// OutputPort.size is an integer, which is no domain
+TEST(CodeValidator, MemberOfTheWrongTypeIsRejected) {
+  ValidatedProgram program(scaleModuleWith("OutputPort.size"),
+                           "temp_validator_port_size_domain.stride");
+  ASSERT_NE(program.tree, nullptr);
+  auto errors = program.errorsOfType(LangError::InvalidPortType);
+  ASSERT_EQ(errors.size(), 1u) << program.allErrors();
+  EXPECT_EQ(errors[0].errorTokens[1], "domain");
+}
+
+// A port has no `domian`
+TEST(CodeValidator, UndeclaredMemberIsRejected) {
+  ValidatedProgram program(scaleModuleWith("OutputPort.domian"),
+                           "temp_validator_port_domian.stride");
+  ASSERT_NE(program.tree, nullptr);
+  auto errors = program.errorsOfType(LangError::InvalidPortType);
+  ASSERT_EQ(errors.size(), 1u) << program.allErrors();
+  EXPECT_EQ(errors[0].errorTokens[1], "domain");
+}
+
+// A member the declaration sets is checked by its value
+TEST(CodeValidator, MemberWithAValueIsCheckedByTheValue) {
+  ValidatedProgram valid(R"(
+_domainDefinition AudioDom {
+    rate: 100
+}
+signal Level { type: Real domain: AudioDom rate: AudioDom.rate default: 0 }
+)",
+                         "temp_validator_member_value.stride");
+  ASSERT_NE(valid.tree, nullptr);
+  EXPECT_TRUE(valid.errorsOfType(LangError::InvalidPortType).empty())
+      << valid.allErrors();
+
+  // 100 is no domain
+  ValidatedProgram invalid(R"(
+_domainDefinition AudioDom {
+    rate: 100
+}
+signal Level { type: Real domain: AudioDom.rate default: 0 }
+)",
+                           "temp_validator_member_value_wrong.stride");
+  ASSERT_NE(invalid.tree, nullptr);
+  auto errors = invalid.errorsOfType(LangError::InvalidPortType);
+  ASSERT_EQ(errors.size(), 1u) << invalid.allErrors();
+  EXPECT_EQ(errors[0].errorTokens[1], "domain");
+}
+
+// A member whose property allows _Any is taken, with a warning
+TEST(CodeValidator, MemberThatAllowsAnyTypeWarns) {
+  ValidatedProgram program(R"(
+type _Holder {
+    typeName: "holder"
+    properties: [
+        typeProperty Anything {
+            name: "anything"
+            allowedTypes: _Any
+            default: none
+            required: off
+        }
+    ]
+    inherits: [_Base]
+}
+holder Holder {}
+signal Level { type: Real domain: Holder.anything default: 0 }
+)",
+                           "temp_validator_member_any.stride");
+  ASSERT_NE(program.tree, nullptr);
+  EXPECT_TRUE(program.errorsOfType(LangError::InvalidPortType).empty())
+      << program.allErrors();
+  bool warned = false;
+  for (const auto &warning : program.validator->getWarnings()) {
+    if (warning.type == LangError::UncheckedMemberType) {
+      warned = true;
+      EXPECT_EQ(warning.severity, LangError::Warning);
+      EXPECT_EQ(warning.errorTokens[0], "Holder.anything");
+      EXPECT_EQ(warning.errorTokens[2], "domain");
+    }
+  }
+  EXPECT_TRUE(warned);
+}
+
+// What a state's streams leave without a rate gets the rate of the domain
+// that ticks its state machine
+TEST(CodeValidator, StateStreamsTakeTheRateOfTheTickingDomain) {
+  ValidatedProgram program(R"(
+_domainDefinition Ticked {
+    rate: 50
+    stateMachines: [Machine]
+}
+signal Count { type: Int default: 0 }
+state Counting {
+    onProcess: [
+        Count + 1 >> Count;
+    ]
+}
+state Machine {
+    initialState: Counting
+    states: [Counting]
+}
+)",
+                           "temp_validator_state_rate.stride");
+  ASSERT_NE(program.tree, nullptr);
+  EXPECT_TRUE(program.errorsOfType(LangError::UnresolvedRate).empty())
+      << program.allErrors();
+  auto count = ASTQuery::findDeclarationByName("Count", {}, program.tree);
+  ASSERT_NE(count, nullptr);
+  EXPECT_DOUBLE_EQ(CodeAnalysis::getNodeRate(count, {}, program.tree), 50.0);
+}
+
+namespace {
+// An oscillator, which needs the rate of its output, in a state of Machine
+std::string oscillatorStateTickedBy(const std::string &tickingDomain) {
+  return R"(
+import Dsp::Generators as Generators
+_domainDefinition Ticking {
+)" + tickingDomain + R"(
+    stateMachines: [Machine]
+}
+signal Level { type: Real default: 0 }
+state Sounding {
+    onProcess: [
+        Generators::Oscillator(frequency: 440) >> Level;
+    ]
+}
+state Machine {
+    initialState: Sounding
+    states: [Sounding]
+}
+)";
+}
+} // namespace
+
+// A domain without a rate (an event domain) gives none: a block in a state
+// it ticks that needs a rate has none, which its constraints report
+TEST(CodeValidator, StateStreamsTickedByAnEventDomainNeedARate) {
+  ValidatedProgram program(oscillatorStateTickedBy("    rate: none"),
+                           "temp_validator_state_event_rate.stride");
+  ASSERT_NE(program.tree, nullptr);
+  EXPECT_FALSE(program.errorsOfType(LangError::ConstraintFail).empty())
+      << program.allErrors();
+
+  // A domain with a rate gives it
+  ValidatedProgram rated(oscillatorStateTickedBy("    rate: 100"),
+                         "temp_validator_state_rated.stride");
+  ASSERT_NE(rated.tree, nullptr);
+  EXPECT_TRUE(rated.errorsOfType(LangError::ConstraintFail).empty())
+      << rated.allErrors();
+}
+
+// A rate the declaration asks for, from an event domain, is no rate
+TEST(CodeValidator, StateStreamsTickedByAnEventDomainLeaveDeclaredRateUnresolved) {
+  ValidatedProgram program(R"(
+_domainDefinition EventDom {
+    rate: none
+    stateMachines: [Machine]
+}
+signal Level { type: Real default: 0 rate: EventDom.rate }
+state Raising {
+    onProcess: [
+        Level + 1 >> Level;
+    ]
+}
+state Machine {
+    initialState: Raising
+    states: [Raising]
+}
+)",
+                           "temp_validator_state_declared_rate.stride");
+  ASSERT_NE(program.tree, nullptr);
+  auto errors = program.errorsOfType(LangError::UnresolvedRate);
+  ASSERT_EQ(errors.size(), 1u) << program.allErrors();
+  EXPECT_EQ(errors[0].errorTokens[0], "Level");
+}
+

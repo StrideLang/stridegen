@@ -423,13 +423,77 @@ std::string getStreamTargetDomain(const std::shared_ptr<StreamNode> &stream,
   return CodeAnalysis::getNodeDomainName(lastNode, scope, tree);
 }
 
+// The domain a declaration runs in. A domain given by a member that holds
+// no value here, such as a port's (domain: OutputPort.domain), is set where
+// the module or reaction is called: `boundAtCall` is set when the member's
+// type allows a domain, and no domain is returned.
+std::string declarationDomain(const std::shared_ptr<DeclarationNode> &decl,
+                              const ScopeStack &scope, const ASTNode &tree,
+                              bool &boundAtCall) {
+  boundAtCall = false;
+  auto domainNode = decl->getPropertyValue("domain");
+  if (domainNode && domainNode->getNodeType() == AST::MemberAccess) {
+    auto member = ASTValidation::resolveMemberAccess(domainNode, scope, tree);
+    if (member.value) {
+      return ASTQuery::getDomainIdentifier(member.value, scope, tree);
+    }
+    if (member.found) {
+      boundAtCall = ASTValidation::memberTypesMatch(
+                        member.types, {"_DomainDefinition"}, scope, tree) ||
+                    std::find(member.types.begin(), member.types.end(),
+                              "_Any") != member.types.end();
+      return {};
+    }
+  }
+  return CodeAnalysis::getNodeDomainName(decl, scope, tree);
+}
+
+// Whether what the stream writes has a domain set at the call
+bool streamTargetBoundAtCall(const std::shared_ptr<StreamNode> &stream,
+                             const ScopeStack &scope, const ASTNode &tree) {
+  ASTNode last = stream->getRight();
+  while (last && last->getNodeType() == AST::Stream) {
+    last = std::static_pointer_cast<StreamNode>(last)->getRight();
+  }
+  if (!last) {
+    return false;
+  }
+  std::vector<ASTNode> targets = last->getNodeType() == AST::List
+                                     ? last->getChildren()
+                                     : std::vector<ASTNode>{last};
+  for (const auto &target : targets) {
+    if (!target || (target->getNodeType() != AST::Entity &&
+                    target->getNodeType() != AST::Array)) {
+      continue;
+    }
+    if (auto decl = ASTQuery::findDeclarationForNode(target, scope, tree)) {
+      bool bound = false;
+      declarationDomain(decl, scope, tree, bound);
+      if (bound) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// A read is checked when both domains are known. A domain set at the call
+// (see declarationDomain) is valid by its type: any domain it allows can be
+// the one the call gives.
 void validateStreamCrossDomainAccess(const std::shared_ptr<StreamNode> &stream,
                                      const std::string &enclosingDomain,
+                                     bool enclosingBoundAtCall,
                                      const ScopeStack &scope,
                                      const ASTNode &tree,
                                      std::vector<LangError> &errors) {
+  if (enclosingBoundAtCall) {
+    return;
+  }
   std::string targetDom = enclosingDomain;
   if (targetDom.empty()) {
+    if (streamTargetBoundAtCall(stream, scope, tree)) {
+      return;
+    }
     targetDom = getStreamTargetDomain(stream, scope, tree);
   }
   if (targetDom.empty()) {
@@ -473,9 +537,16 @@ void validateStreamCrossDomainAccess(const std::shared_ptr<StreamNode> &stream,
         entityType != "trigger") {
       continue;
     }
-    std::string sourceDom = CodeAnalysis::getNodeDomainName(decl, scope, tree);
-    if (sourceDom.empty() || sourceDom == targetDom ||
+    bool sourceBoundAtCall = false;
+    std::string sourceDom =
+        declarationDomain(decl, scope, tree, sourceBoundAtCall);
+    if (sourceBoundAtCall || sourceDom.empty() || sourceDom == targetDom ||
         stripDomainFramework(sourceDom) == stripDomainFramework(targetDom)) {
+      continue;
+    }
+    // A domain that isn't declared is reported as an undeclared name
+    if (!ASTQuery::findDomainDeclaration(sourceDom, tree) ||
+        !ASTQuery::findDomainDeclaration(targetDom, tree)) {
       continue;
     }
     if (!ASTQuery::getCommonAncestorDomain(sourceDom, targetDom, tree).empty()) {
@@ -547,21 +618,27 @@ CodeValidator::findInvalidCrossDomainAccess(const ASTNode &tree) {
     return errors;
   }
 
-  std::function<void(const ASTNode &, const std::string &, ScopeStack)> visit =
-      [&](const ASTNode &node, const std::string &currentDomain,
-          ScopeStack scope) {
+  std::function<void(const ASTNode &, const std::string &, bool, ScopeStack)>
+      visit = [&](const ASTNode &node, const std::string &currentDomain,
+                  bool currentBoundAtCall, ScopeStack scope) {
         if (!node) {
           return;
         }
         std::string dom = currentDomain;
+        bool domBoundAtCall = currentBoundAtCall;
         if (node->getNodeType() == AST::Declaration ||
             node->getNodeType() == AST::ArrayDeclaration) {
           auto decl = std::static_pointer_cast<DeclarationNode>(node);
           if (auto domProp = decl->getPropertyValue("domain")) {
-            std::string resolvedDom =
-                ASTQuery::getDomainIdentifier(domProp, scope, tree);
-            dom = resolvedDom.empty() ? ASTQuery::getNodeName(domProp)
-                                      : resolvedDom;
+            if (domProp->getNodeType() == AST::MemberAccess) {
+              dom = declarationDomain(decl, scope, tree, domBoundAtCall);
+            } else {
+              std::string resolvedDom =
+                  ASTQuery::getDomainIdentifier(domProp, scope, tree);
+              dom = resolvedDom.empty() ? ASTQuery::getNodeName(domProp)
+                                        : resolvedDom;
+              domBoundAtCall = false;
+            }
           }
           if (auto entities = decl->getPropertyValue("entities")) {
             scope.push_back({decl, entities->getChildren()});
@@ -570,30 +647,30 @@ CodeValidator::findInvalidCrossDomainAccess(const ASTNode &tree) {
             for (const auto &sNode : streams->getChildren()) {
               if (sNode && sNode->getNodeType() == AST::Stream) {
                 validateStreamCrossDomainAccess(
-                    std::static_pointer_cast<StreamNode>(sNode), dom, scope,
-                    tree, errors);
+                    std::static_pointer_cast<StreamNode>(sNode), dom,
+                    domBoundAtCall, scope, tree, errors);
               }
             }
           }
           if (auto entities = decl->getPropertyValue("entities")) {
             for (const auto &child : entities->getChildren()) {
-              visit(child, dom, scope);
+              visit(child, dom, domBoundAtCall, scope);
             }
           }
           return;
         }
         if (node->getNodeType() == AST::Stream) {
           validateStreamCrossDomainAccess(
-              std::static_pointer_cast<StreamNode>(node), dom, scope, tree,
-              errors);
+              std::static_pointer_cast<StreamNode>(node), dom, domBoundAtCall,
+              scope, tree, errors);
           return;
         }
         for (const auto &child : node->getChildren()) {
-          visit(child, dom, scope);
+          visit(child, dom, domBoundAtCall, scope);
         }
       };
 
-  visit(tree, "", {});
+  visit(tree, "", false, {});
   return errors;
 }
 
@@ -1452,6 +1529,14 @@ void CodeValidator::validate() {
   validateRates(m_tree);
   validateConstraints(m_tree);
 
+  // Checks shared with ASTValidation put their warnings among the errors
+  auto firstWarning = std::stable_partition(
+      m_errors.begin(), m_errors.end(), [](const LangError &diagnostic) {
+        return diagnostic.severity != LangError::Warning;
+      });
+  m_warnings.insert(m_warnings.end(), firstWarning, m_errors.end());
+  m_errors.erase(firstWarning, m_errors.end());
+
   sortDiagnostics();
 }
 
@@ -1778,6 +1863,44 @@ void CodeValidator::validateConstraints(const ASTNode &tree) {
             }
           }
         }
+      } else if (decl->getEntityType() == "state") {
+        validateStateConstraints(decl, ScopeStack(), tree);
+      }
+    }
+  }
+}
+
+// A state's streams run when the domain that ticks its machine does: a
+// block they call that needs a rate has none in an event domain.
+void CodeValidator::validateStateConstraints(
+    const std::shared_ptr<DeclarationNode> &state, ScopeStack scope,
+    const ASTNode &tree) {
+  auto entitiesNode = state->getPropertyValue("entities");
+  scope.push_back({state, entitiesNode && entitiesNode->getNodeType() ==
+                                              AST::List
+                              ? entitiesNode->getChildren()
+                              : std::vector<ASTNode>{}});
+  for (const char *streamsName : {"onEntry", "onProcess", "onExit"}) {
+    auto streamsNode = state->getPropertyValue(streamsName);
+    if (!streamsNode) {
+      continue;
+    }
+    for (const auto &streamChild : streamsNode->getChildren()) {
+      if (streamChild && streamChild->getNodeType() == AST::Stream) {
+        validateConstraintsForStream(
+            std::static_pointer_cast<StreamNode>(streamChild), scope, tree);
+      }
+    }
+  }
+  // States declared inside it. A state it names is declared, and checked,
+  // where it is.
+  if (auto states = state->getPropertyValue("states")) {
+    for (const auto &child : states->getChildren()) {
+      if (child && child->getNodeType() == AST::Declaration &&
+          std::static_pointer_cast<DeclarationNode>(child)->getEntityType() ==
+              "state") {
+        validateStateConstraints(
+            std::static_pointer_cast<DeclarationNode>(child), scope, tree);
       }
     }
   }

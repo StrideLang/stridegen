@@ -38,9 +38,17 @@ private:
 
   void resolveStreamRatesReverse(const std::shared_ptr<StreamNode> &stream,
                                  const ScopeStack &scope, const ASTNode &tree);
+  // A member left without a rate gets the default rate of its domain, or
+  // `fallbackRate` when it's given (> 0)
   void resolveStreamRates(const std::shared_ptr<StreamNode> &stream,
                           const ScopeStack &scope, const ASTNode &tree,
-                          bool fallbackToDomainDefault = true);
+                          bool fallbackToDomainDefault = true,
+                          double fallbackRate = -1.0);
+  // Streams of states (onEntry, onProcess, onExit) run when the domain that
+  // lists their state machine in `stateMachines` ticks it: what they leave
+  // without a rate gets that domain's rate. A domain without a rate (an event
+  // or one-shot domain) gives none, and the validator reports what needs one.
+  void resolveStateStreamRates(const ScopeStack &scope, const ASTNode &tree);
   void resolveStreamTypesReverse(const std::shared_ptr<StreamNode> &stream,
                                  const ScopeStack &stack, const ASTNode &tree);
   void resolveStreamTypesForward(const std::shared_ptr<StreamNode> &stream,

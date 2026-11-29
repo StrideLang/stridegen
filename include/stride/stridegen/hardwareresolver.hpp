@@ -36,11 +36,12 @@ namespace strd {
 // The three layers of a hardware description. Each layer names the one
 // below it with `overlays:`. Boards are declared as `hardwareBoard`, since
 // `board` is a game library type:
-//   board  -> board or device   (platforms/<P>/boards/<Name>.stride)
-//   device -> device or core    (platforms/<P>/devices/<Name>.stride)
-//   core   -> core              (platforms/<P>/cores/<Name>.stride, then
-//                                 cores/<Name>.stride for cores that several
-//                                 platforms share)
+//   board  -> board or device   (hardware/<family>/boards/<Name>.stride)
+//   device -> device or core    (hardware/<family>/devices/<Name>.stride)
+//   core   -> core              (hardware/<family>/cores/<Name>.stride; a
+//                                 family may hold only cores, e.g. cortex-m)
+// No layer names its platform. The platforms that run a board are the ones
+// whose Platform.stride lists one of its layers in supportedDevices.
 enum class HardwareKind { Core, Device, Board };
 
 const char *hardwareKindName(HardwareKind kind);
@@ -113,7 +114,13 @@ struct BoardPin {
   std::string port; // empty for an FPGA package pin
   int bit = -1;
   std::string package;
-  std::optional<int64_t> analog;
+  // Added by pinFeatures: the ADC input and DAC output channels and the
+  // peripheral each belongs to (ADC1, DAC). A unit is empty when the device
+  // declares no adc or dac peripheral.
+  std::optional<int64_t> adc;
+  std::string adcUnit;
+  std::optional<int64_t> dac;
+  std::string dacUnit;
   std::vector<std::string> modes;      // added by pinFeatures
   std::vector<std::string> interrupts; // added by pinFeatures
   std::string interruptVector;         // added by pinFeatures (interruptSource.vector)
@@ -287,10 +294,39 @@ public:
                                           const std::string &name,
                                           std::string *error = nullptr) const;
 
+  // Looks in the search directories (the program's folder), then the groups
+  // of libraryFolders(), each folder's boards/, devices/ and cores/. A name
+  // found in two folders of one group is ambiguous: nothing is returned and
+  // `error` names the files.
   std::optional<HardwareLayer> findLayer(const std::string &platformName,
-                                         const std::string &name) const;
+                                         const std::string &name,
+                                         std::string *error = nullptr) const;
+
+  // The folders that hold boards/, devices/ and cores/, in groups searched in
+  // order: every hardware/<family>; then, for roots laid out before hardware/
+  // existed, the used platform's folder, strideroot itself (cores/), and the
+  // other platforms' folders.
+  std::vector<std::vector<std::string>>
+  libraryFolders(const std::string &platformName) const;
+
+  // The folders under strideroot/platforms and strideroot/hardware, sorted.
+  std::vector<std::string> platformNames() const;
+  std::vector<std::string> hardwareFamilies() const;
+
+  // The platforms that can run this hardware: those whose Platform.stride
+  // lists a layer of its chain in supportedDevices (or as defaultDevice).
+  // Sorted. A board doesn't name its platform; this is how it is found.
+  std::vector<std::string>
+  platformsSupporting(const ResolvedHardware &hardware) const;
 
   const std::string &strideroot() const { return m_strideroot; }
+
+  // Checks each file of the chain against the library's hardware types
+  // (device, pin, gpioPort, uart, openocd, ...): a key its entry's type does
+  // not declare, such as `analog:` on a pin, and an entry of a type the
+  // library does not have. Then checks the merged adc and dac channels: a
+  // unit must name one of the device's peripherals of that kind.
+  std::vector<GpioError> checkHardware(const ResolvedHardware &hardware) const;
 
   void addSearchDirectory(const std::string &dir);
   const std::vector<std::string> &searchDirectories() const {

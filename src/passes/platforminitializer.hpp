@@ -10,6 +10,7 @@
 #define PLATFORMINITIALIZER_HPP
 
 #include "resolvercontext.hpp"
+#include "stride/parser/platformnode.h"
 
 namespace strd {
 
@@ -26,6 +27,10 @@ public:
   const std::optional<ResolvedHardware> &ensureHardwareResolved();
 
 private:
+  void checkPlatformSupportsHardware(const HardwareResolver &resolver,
+                                     const SystemNode &systemNode,
+                                     const ResolvedHardware &hardware);
+
   ResolverContext &m_ctx;
 };
 

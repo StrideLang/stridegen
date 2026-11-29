@@ -18,6 +18,7 @@
 #include "stride/utils/astquery.h"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 
 using namespace strd;
@@ -158,6 +159,71 @@ void RateAndTypeResolver::resolveRatesAndTypes(const ScopeStack &scope,
       resolveStreamRatesReverse(stream, scope, tree);
     }
   }
+
+  resolveStateStreamRates(scope, tree);
+}
+
+void RateAndTypeResolver::resolveStateStreamRates(const ScopeStack &scope,
+                                                  const ASTNode &tree) {
+  for (const ASTNode &node : m_ctx.tree->getChildren()) {
+    if (!node || node->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto domainDecl = std::static_pointer_cast<DeclarationNode>(node);
+    auto machines = domainDecl->getPropertyValue("stateMachines");
+    if (domainDecl->getEntityType() != "_domainDefinition" || !machines ||
+        machines->getNodeType() != AST::List) {
+      continue;
+    }
+    double domainRate = ASTQuery::getDomainDefaultRate(domainDecl);
+    std::set<const void *> visited;
+    // A state machine is a state with `states`, which can be machines too
+    std::function<void(const ASTNode &)> visitState = [&](const ASTNode &ref) {
+      if (!ref || ref->getNodeType() != AST::Entity) {
+        return;
+      }
+      auto stateDecl = ASTQuery::findDeclarationByName(
+          ASTQuery::getNodeName(ref), scope, m_ctx.tree,
+          ref->getNamespaceList());
+      if (!stateDecl || stateDecl->getEntityType() != "state" ||
+          !visited.insert(stateDecl.get()).second) {
+        return;
+      }
+      ScopeStack localScope = scope;
+      auto entities = stateDecl->getPropertyValue("entities");
+      if (entities && entities->getNodeType() == AST::List) {
+        localScope.push_back({stateDecl, entities->getChildren()});
+      }
+      for (const char *handler : {"onEntry", "onProcess", "onExit"}) {
+        auto streams = stateDecl->getPropertyValue(handler);
+        if (!streams) {
+          continue;
+        }
+        std::vector<ASTNode> list = streams->getNodeType() == AST::List
+                                        ? streams->getChildren()
+                                        : std::vector<ASTNode>{streams};
+        for (const auto &streamNode : list) {
+          if (!streamNode || streamNode->getNodeType() != AST::Stream) {
+            continue;
+          }
+          auto stream = std::static_pointer_cast<StreamNode>(streamNode);
+          resolveStreamRatesReverse(stream, localScope, tree);
+          resolveStreamRates(stream, localScope, tree, domainRate > 0,
+                             domainRate);
+          resolveStreamRatesReverse(stream, localScope, tree);
+        }
+      }
+      auto states = stateDecl->getPropertyValue("states");
+      if (states && states->getNodeType() == AST::List) {
+        for (const auto &child : states->getChildren()) {
+          visitState(child);
+        }
+      }
+    };
+    for (const auto &machine : machines->getChildren()) {
+      visitState(machine);
+    }
+  }
 }
 
 void RateAndTypeResolver::resolveStreamRatesReverse(
@@ -203,11 +269,14 @@ void RateAndTypeResolver::resolveStreamRatesReverse(
 
 void RateAndTypeResolver::resolveStreamRates(
     const std::shared_ptr<StreamNode> &stream, const ScopeStack &scope,
-    const ASTNode &tree, bool fallbackToDomainDefault) {
+    const ASTNode &tree, bool fallbackToDomainDefault, double fallbackRate) {
   if (!stream) {
     return;
   }
   auto resolveDefaultDomainRate = [&](const ASTNode &node) -> double {
+    if (fallbackRate > 0) {
+      return fallbackRate;
+    }
     ASTNode domNode = CodeAnalysis::getNodeDomain(node, scope, m_ctx.tree);
     if (!domNode) {
       domNode = CodeAnalysis::getNodeDomain(stream, scope, m_ctx.tree);
@@ -280,7 +349,8 @@ void RateAndTypeResolver::resolveStreamRates(
   if (right->getNodeType() == AST::Stream) {
     auto rightStream = std::static_pointer_cast<StreamNode>(right);
     propagateToRightTarget(rightStream->getLeft());
-    resolveStreamRates(rightStream, scope, tree, fallbackToDomainDefault);
+    resolveStreamRates(rightStream, scope, tree, fallbackToDomainDefault,
+                       fallbackRate);
   } else {
     propagateToRightTarget(right);
   }
