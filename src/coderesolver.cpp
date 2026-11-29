@@ -35,10 +35,150 @@
 #include "passes/resolvercontext.hpp"
 #include "passes/streamexpander.hpp"
 #include "passes/typecastresolver.hpp"
+#include "stride/parser/declarationnode.h"
+#include "stride/parser/platformnode.h"
+#include "stride/parser/valuenode.h"
+#include "stride/stridegen/strideframework.hpp"
+#include "stride/stridegen/stridesystem.hpp"
 #include "stride/utils/astfunctions.h"
 #include "stride/utils/astquery.h"
 
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <set>
+
 using namespace strd;
+
+namespace {
+
+// strideroot files parsed once per process: they don't change during a run.
+ASTNode parseOnce(const std::string &path) {
+  static std::mutex mutex;
+  static std::map<std::string, ASTNode> trees;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = trees.find(path);
+  if (it == trees.end()) {
+    ASTNode tree = std::filesystem::exists(path)
+                       ? AST::parseFile(path.c_str(), nullptr)
+                       : nullptr;
+    it = trees.emplace(path, tree).first;
+  }
+  return it->second;
+}
+
+std::shared_ptr<DeclarationNode> findDeclaration(const ASTNode &tree,
+                                                 const std::string &entityType,
+                                                 const std::string &name = {}) {
+  for (const auto &node : tree ? tree->getChildren() : std::vector<ASTNode>{}) {
+    if (!node || node->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    if (decl->getEntityType() == entityType &&
+        (name.empty() || decl->getName() == name)) {
+      return decl;
+    }
+  }
+  return nullptr;
+}
+
+// The level a framework is at when its description doesn't say: the
+// `default` of the `support` property of the _frameworkDescription type.
+std::string defaultSupportLevel(const std::string &libraryDir) {
+  ASTNode schema = parseOnce(libraryDir + "/Framework.stride");
+  for (const auto &node : schema ? schema->getChildren()
+                                 : std::vector<ASTNode>{}) {
+    if (!node || node->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto type = std::static_pointer_cast<DeclarationNode>(node);
+    if (type->getEntityType() != "type" ||
+        ASTQuery::valueText(type->getPropertyValue("typeName")) !=
+            "_frameworkDescription") {
+      continue;
+    }
+    auto properties = type->getPropertyValue("properties");
+    for (const auto &item : properties ? properties->getChildren()
+                                       : std::vector<ASTNode>{}) {
+      if (!item || item->getNodeType() != AST::Declaration) {
+        continue;
+      }
+      auto property = std::static_pointer_cast<DeclarationNode>(item);
+      if (ASTQuery::valueText(property->getPropertyValue("name")) ==
+          "support") {
+        return ASTQuery::valueText(property->getPropertyValue("default"));
+      }
+    }
+  }
+  return {};
+}
+
+// A FrameworkSupport warning for each framework the program uses whose
+// support level has `warn: on`. The level comes from the framework's
+// description (or the schema's default) and whether it warns from its
+// declaration in Support.stride; the words are in LangError, so they can be
+// translated.
+std::vector<LangError> frameworkSupportWarnings(const StrideSystem &system,
+                                                const std::string &strideroot,
+                                                const ASTNode &tree) {
+  std::vector<LangError> warnings;
+  const std::string libraryDir = strideroot + "/library/1.0";
+  ASTNode levels = parseOnce(libraryDir + "/Support.stride");
+  const std::string defaultLevel = defaultSupportLevel(libraryDir);
+
+  // At the program's `use` line; a system the compiler added (a program
+  // without `use` runs on JIT) points at the program's file.
+  LangError location;
+  location.filename = tree ? tree->getFilename() : std::string();
+  location.lineNumber = 0;
+  auto systems = ASTQuery::getSystemNodes(tree);
+  if (!systems.empty() &&
+      systems.front()->getFilename() == location.filename) {
+    systems.front()->copyLocationTo(location);
+  }
+
+  std::set<std::string> reported;
+  for (const auto &framework : system.getFrameworks()) {
+    if (!framework || !reported.insert(framework->getFramework()).second) {
+      continue;
+    }
+    // Only the framework's own description: support is not inherited.
+    ASTNode root =
+        parseOnce(framework->buildPlatformLibPath() + "/Framework.stride");
+    auto description = findDeclaration(root, "_frameworkDescription");
+    if (!description) {
+      continue;
+    }
+    std::string level =
+        ASTQuery::valueText(description->getPropertyValue("support"));
+    if (level.empty()) {
+      level = defaultLevel;
+    }
+    auto levelDecl = findDeclaration(levels, "supportLevel", level);
+    if (!levelDecl) {
+      continue;
+    }
+    // Off unless the level says `warn: on`, as the type's default is.
+    auto warn = levelDecl->getPropertyValue("warn");
+    if (!warn || warn->getNodeType() != AST::Switch ||
+        !std::static_pointer_cast<ValueNode>(warn)->getSwitchValue()) {
+      continue;
+    }
+    LangError warning = location;
+    warning.type = LangError::FrameworkSupport;
+    warning.severity = LangError::Warning;
+    std::string name =
+        ASTQuery::valueText(description->getPropertyValue("frameworkName"));
+    warning.errorTokens = {
+        name.empty() ? framework->getFramework() : name, level,
+        ASTQuery::valueText(description->getPropertyValue("supportNote"))};
+    warnings.push_back(warning);
+  }
+  return warnings;
+}
+
+} // namespace
 
 CodeResolver::CodeResolver(ASTNode tree, std::string striderootDir,
                            SystemConfiguration systemConfig,
@@ -87,7 +227,7 @@ void CodeResolver::process() {
   domainResolver.resolveDomainAliases();
   gpioConfigurator.processGpio();
   platformInit.declarePlatformConstants();
-  if (!m_ctx->errors.empty()) {
+  if (m_ctx->hasErrors()) {
     return;
   }
 
@@ -148,4 +288,12 @@ void CodeResolver::process() {
 
   connAnalyzer.analyzePersistence();
   connAnalyzer.analyzeStreamDependencies();
+
+  // Last, so these warnings never stop a pass that bails out on errors.
+  if (m_ctx->system) {
+    for (auto &warning : frameworkSupportWarnings(
+             *m_ctx->system, m_ctx->striderootDir, m_ctx->tree)) {
+      m_ctx->errors.push_back(std::move(warning));
+    }
+  }
 }

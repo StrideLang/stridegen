@@ -37,13 +37,26 @@ struct ResolverContext {
   std::string hardwareResolveError;
 
   void addError(LangError::ErrorType type, const std::string &file, int line,
-                const std::vector<std::string> &tokens) {
+                const std::vector<std::string> &tokens,
+                LangError::Severity severity = LangError::Error) {
     LangError err;
     err.type = type;
+    err.severity = severity;
     err.filename = file;
     err.lineNumber = line;
     err.errorTokens = tokens;
     errors.push_back(std::move(err));
+  }
+
+  // Whether `errors` holds an error, not only warnings: a pass stops on
+  // errors, and warnings such as a caution pin don't stop it.
+  bool hasErrors() const {
+    for (const auto &error : errors) {
+      if (error.severity == LangError::Error) {
+        return true;
+      }
+    }
+    return false;
   }
 };
 

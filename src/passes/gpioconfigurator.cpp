@@ -146,9 +146,12 @@ void GpioConfigurator::processGpio() {
   }
   for (const auto &error :
        HardwareResolver::checkGpioPins(*hardware, configs)) {
-    addError(error.file, error.line, error.message);
+    m_ctx.addError(LangError::InvalidHardware, error.file, error.line,
+                   {error.message},
+                   error.warning ? LangError::Warning : LangError::Error);
   }
-  if (!m_ctx.errors.empty()) {
+  // A caution pin is a warning: the pins are still set up.
+  if (m_ctx.hasErrors()) {
     return;
   }
 

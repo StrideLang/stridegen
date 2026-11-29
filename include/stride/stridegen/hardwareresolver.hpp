@@ -119,7 +119,16 @@ struct BoardPin {
   std::string interruptVector;         // added by pinFeatures (interruptSource.vector)
   std::optional<GpioInterruptSource> interruptSource;
   std::vector<PinRoute> routes;
+  // What holds the pin so a program can't use it, from the device's
+  // pinFeatures or any label of the chip pin on the board.
   std::string reservedBy;
+  // Why a program using it gets a warning (CautionStrapping, ...) and the
+  // layer's detail, from pinFeatures or the board's labels.
+  std::string caution;
+  std::string cautionNote;
+  // pinFeatures' limits: per gpioPin option (mode, pull, ...), the only
+  // values this pin allows.
+  std::map<std::string, std::vector<std::string>> limits;
 };
 
 struct GpioPinConfig {
@@ -147,6 +156,7 @@ struct GpioError {
   std::string file;
   int line = 0;
   std::string message;
+  bool warning = false; // a pin that needs care: the program still builds
 };
 
 struct PinAccess {

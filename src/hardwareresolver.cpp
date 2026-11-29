@@ -309,6 +309,23 @@ void validateDeviceFields(const ResolvedHardware &hardware,
   }
 }
 
+// The words of a pin caution's warning (Gpio.stride decides which pins have
+// one). Here, not in Stride, so they can be translated.
+std::string cautionText(const std::string &caution) {
+  if (caution == "CautionStrapping") {
+    return "is a strapping pin: the chip reads it at reset to choose how it "
+           "boots, so what is wired to it must let it reach its boot level";
+  }
+  if (caution == "CautionDebug") {
+    return "carries the debug port: while the program uses it, a probe can't "
+           "connect";
+  }
+  if (caution == "CautionBoardWired") {
+    return "is wired to something on the board, which the program shares";
+  }
+  return "needs care (" + caution + ")";
+}
+
 void validateSinglePin(const ResolvedHardware &hardware,
                        const std::string &device, const GpioPinConfig &pin,
                        std::vector<GpioError> &errors,
@@ -355,8 +372,17 @@ void validateSinglePin(const ResolvedHardware &hardware,
       device + " pin " + port->name + "." + std::to_string(boardPin->bit);
   if (!boardPin->reservedBy.empty()) {
     fail("pin '" + pin.label + "' (" + chipPin + ") is reserved by " +
-         boardPin->reservedBy + ", which the runtime uses");
+         boardPin->reservedBy + ", so a program can't use it");
     return;
+  }
+  if (!boardPin->caution.empty()) {
+    std::string message = "gpioPin " + pin.name + ": pin '" + pin.label +
+                          "' (" + chipPin + ") " +
+                          cautionText(boardPin->caution);
+    if (!boardPin->cautionNote.empty()) {
+      message += " (" + boardPin->cautionNote + ")";
+    }
+    errors.push_back({pin.file, pin.line, message, true});
   }
 
   for (const auto &[key, typeClass] : optionKeys()) {
@@ -989,6 +1015,18 @@ void ResolvedHardware::ensureGpioCache() const {
       if (reserved && reserved->getNodeType() == AST::String) {
         pin.reservedBy = ASTQuery::valueText(reserved);
       }
+      pin.caution = optionName(f->getPropertyValue("caution"));
+      auto cautionNote = f->getPropertyValue("cautionNote");
+      if (cautionNote && cautionNote->getNodeType() == AST::String) {
+        pin.cautionNote = ASTQuery::valueText(cautionNote);
+      }
+      if (auto limits = f->getPropertyValue("limits")) {
+        for (const auto &option : optionKeys()) {
+          if (auto allowed = ASTQuery::recordValue(limits, option.first)) {
+            pin.limits[option.first] = optionNameList(allowed);
+          }
+        }
+      }
       if (auto isrcNode = f->getPropertyValue("interruptSource")) {
         if (auto isrcDecl = asDeclaration(isrcNode)) {
           GpioInterruptSource isrc;
@@ -1023,6 +1061,59 @@ void ResolvedHardware::ensureGpioCache() const {
     }
     pin.routes.insert(pin.routes.end(), anyRoutes.begin(), anyRoutes.end());
     m_cachedPins.push_back(std::move(pin));
+  }
+
+  // What the board says about a label (reservedBy, caution, cautionNote)
+  // holds for the chip pin, so for every label of it. The chip's own
+  // caution comes first; the board's note is added to it.
+  struct BoardSays {
+    std::string reservedBy, caution, cautionNote;
+  };
+  std::map<std::pair<std::string, int>, BoardSays> byChipPin;
+  for (const auto &item : listItems(property("pins"))) {
+    auto decl = asDeclaration(item);
+    if (!decl) {
+      continue;
+    }
+    const std::string port = ASTQuery::valueText(decl->getPropertyValue("port"));
+    const int bit =
+        static_cast<int>(intOf(decl->getPropertyValue("bit")).value_or(-1));
+    if (port.empty() || port == "none" || bit < 0) {
+      continue;
+    }
+    auto &says = byChipPin[{port, bit}];
+    auto text = [&](const char *key) {
+      auto value = decl->getPropertyValue(key);
+      return value && value->getNodeType() == AST::String
+                 ? ASTQuery::valueText(value)
+                 : std::string();
+    };
+    if (says.reservedBy.empty()) {
+      says.reservedBy = text("reservedBy");
+    }
+    if (says.caution.empty()) {
+      says.caution = optionName(decl->getPropertyValue("caution"));
+    }
+    if (says.cautionNote.empty()) {
+      says.cautionNote = text("cautionNote");
+    }
+  }
+  for (auto &pin : m_cachedPins) {
+    auto says = byChipPin.find({pin.port, pin.bit});
+    if (says == byChipPin.end()) {
+      continue;
+    }
+    if (pin.reservedBy.empty()) {
+      pin.reservedBy = says->second.reservedBy;
+    }
+    if (pin.caution.empty()) {
+      pin.caution = says->second.caution;
+    }
+    if (!says->second.cautionNote.empty()) {
+      pin.cautionNote = pin.cautionNote.empty()
+                            ? says->second.cautionNote
+                            : pin.cautionNote + "; " + says->second.cautionNote;
+    }
   }
 }
 
@@ -1117,6 +1208,22 @@ ResolvedHardware::supportedValues(const BoardPin &pin,
     auto it = owner.find(value);
     if (it != owner.end() && it->second == option) {
       add(value);
+    }
+  }
+  // The pin's limits keep only what it allows, of what the device offers.
+  for (const auto &[key, typeClass] : optionKeys()) {
+    if (typeClass != option) {
+      continue;
+    }
+    auto limit = pin.limits.find(key);
+    if (limit != pin.limits.end()) {
+      std::vector<std::string> allowed;
+      for (const auto &value : values) {
+        if (contains(limit->second, value)) {
+          allowed.push_back(value);
+        }
+      }
+      values = std::move(allowed);
     }
   }
   return values;

@@ -23,6 +23,7 @@ set(TEST_SOURCES
   codevalidator_tests.cpp
   stridesystem_tests.cpp
   hardwareresolver_tests.cpp
+  pin_reservation_tests.cpp
 )
 
 add_executable(stridegen_tests ${TEST_SOURCES})

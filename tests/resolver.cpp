@@ -1173,3 +1173,65 @@ TEST(FeatureResolverIntegrationTest, InjectionTimeImportFiltering) {
   ASSERT_EQ(activeImports.size(), 1u);
   EXPECT_EQ(activeImports[0]->importName(), "AudioEffects");
 }
+
+namespace {
+std::vector<LangError> frameworkSupportWarnings(const CodeResolver &resolver) {
+  std::vector<LangError> warnings;
+  for (const auto &error : resolver.getErrors()) {
+    if (error.type == LangError::FrameworkSupport) {
+      warnings.push_back(error);
+    }
+  }
+  return warnings;
+}
+} // namespace
+
+// A framework's support level comes from its description in strideroot, and
+// whether it warns from Support.stride. These follow the levels the
+// frameworks declare today: JIT is Stable (no warning), AVR is Preview.
+TEST(Resolver, FrameworkSupportLevelWarnsFromStrideData) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  {
+    auto fileName = writeCodeToFile(R"(
+use JIT version 1.0
+
+signal Out { default: 0.0 }
+1.0 >> Out;
+)");
+    auto tree = AST::parseFile(fileName.c_str(), nullptr);
+    ASSERT_NE(tree, nullptr);
+    CodeResolver resolver(tree, strideroot);
+    resolver.process();
+    EXPECT_TRUE(frameworkSupportWarnings(resolver).empty());
+  }
+  {
+    auto fileName = writeCodeToFile(R"(
+use AVR version 1.0 on ArduinoUno
+
+signal Out { default: 0.0 }
+1.0 >> Out;
+)");
+    auto tree = AST::parseFile(fileName.c_str(), nullptr);
+    ASSERT_NE(tree, nullptr);
+    CodeResolver resolver(tree, strideroot);
+    resolver.process();
+    auto warnings = frameworkSupportWarnings(resolver);
+    ASSERT_EQ(warnings.size(), 1u);
+    const auto &warning = warnings.front();
+    EXPECT_EQ(warning.severity, LangError::Warning);
+    ASSERT_EQ(warning.errorTokens.size(), 3u);
+    EXPECT_EQ(warning.errorTokens[0], "AVR");
+    EXPECT_EQ(warning.errorTokens[1], "Preview");
+    EXPECT_EQ(warning.errorTokens[2], ""); // AVR has no supportNote
+    // At the `use` line of the program.
+    EXPECT_EQ(warning.filename, fileName);
+    EXPECT_EQ(warning.lineNumber, 2);
+    EXPECT_NE(warning.getErrorText().find("Framework 'AVR' is in preview: "),
+              std::string::npos)
+        << warning.getErrorText();
+    // A warning: the program still resolves.
+    for (const auto &error : resolver.getErrors()) {
+      EXPECT_NE(error.severity, LangError::Error) << error.getErrorText();
+    }
+  }
+}
