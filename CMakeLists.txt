@@ -13,6 +13,7 @@ set(STRIDEGEN_SRC
   src/toolmanager.cpp
   src/platformpolicymanager.cpp
   src/hardwareresolver.cpp
+  src/clocktree.cpp
   src/passes/astnormalizer.cpp
   src/passes/connectionanddependencyanalyzer.cpp
   src/passes/domainresolver.cpp
@@ -34,6 +35,7 @@ set(STRIDEGEN_HEADERS
   include/stride/stridegen/toolmanager.hpp
   include/stride/stridegen/platformpolicymanager.hpp
   include/stride/stridegen/hardwareresolver.hpp
+  include/stride/stridegen/clocktree.hpp
 )
 
 if ("${CMAKE_SYSTEM_NAME}" MATCHES "Linux")

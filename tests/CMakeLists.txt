@@ -23,6 +23,7 @@ set(TEST_SOURCES
   codevalidator_tests.cpp
   stridesystem_tests.cpp
   hardwareresolver_tests.cpp
+  clocktree_tests.cpp
   pin_reservation_tests.cpp
 )
 

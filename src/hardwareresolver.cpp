@@ -1529,8 +1529,8 @@ public:
 
   explicit HardwareSchema(const std::string &strideroot) {
     // Object has _Base; the others are what hardware files are written in.
-    static const char *files[] = {"Object", "Framework", "Gpio", "Peripheral",
-                                  "Flasher"};
+    static const char *files[] = {"Object",     "Framework", "Gpio",
+                                  "Peripheral", "Flasher",   "ClockTree"};
     std::map<std::string, std::shared_ptr<DeclarationNode>> bySymbol;
     std::map<std::string, std::shared_ptr<DeclarationNode>> byTypeName;
     for (const char *file : files) {
