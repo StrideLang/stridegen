@@ -721,8 +721,13 @@ TEST(HardwareResolver, Stm32FamilyLayoutPeripheralsAndConsole) {
   EXPECT_TRUE(disco->hasLayer("STM32F4xx"));
   EXPECT_EQ(disco->stringProperty("fpu"), "fpv4-sp-d16");
   EXPECT_EQ(disco->recordInt("memory", "ram").value_or(0), 131072);
-  EXPECT_EQ(disco->recordInt("clocks", "hse").value_or(0), 8000000);
-  EXPECT_EQ(disco->recordInt("clocks", "pllN").value_or(0), 336);
+  // The board's crystal merges into the family's Hse node.
+  EXPECT_EQ(disco->entryInt("clockTree", "Hse", "frequency").value_or(0),
+            8000000);
+  EXPECT_EQ(disco->entryInt("clockTree", "Hse", "max").value_or(0), 26000000);
+  EXPECT_EQ(disco->entryInt("clockSettings", "MainPll", "multiplier")
+                .value_or(0),
+            336);
 
   auto gpiod = disco->gpioPort("GPIOD");
   ASSERT_TRUE(gpiod.has_value());
@@ -743,7 +748,7 @@ TEST(HardwareResolver, Stm32FamilyLayoutPeripheralsAndConsole) {
   EXPECT_EQ(usart2->kind, "uart");
   EXPECT_EQ(usart2->base.value_or(0), 0x40004400);
   EXPECT_EQ(usart2->ip, "stm32.usart.v1");
-  EXPECT_EQ(usart2->bus, "apb1");
+  EXPECT_EQ(usart2->clock, "Pclk1");
   EXPECT_EQ(usart2->enableRegister.value_or(0), 0x40023840);
   EXPECT_EQ(usart2->enableBit, 17);
   EXPECT_FALSE(disco->peripheral("USART9").has_value());

@@ -191,7 +191,7 @@ struct Peripheral {
   std::string kind;  // the entity type: usart, spi, i2c, ...
   std::optional<int64_t> base;
   std::string ip;    // e.g. "stm32.usart.v1"
-  std::string bus;   // clock feeding it, a name in the device's clocks: "apb1"
+  std::string clock; // the clockTree node that clocks it: "Pclk1"
   std::optional<int64_t> enableRegister;
   int enableBit = 0;
   std::shared_ptr<DeclarationNode> declaration;

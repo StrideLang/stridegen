@@ -38,17 +38,20 @@ struct ClockNode {
   std::string name; // Sysclk
   std::string kind; // oscillator, crystalInput, pll, divider, mux
   std::vector<std::string> inputs;
-  // Its output frequency, or nothing when it has no clock: it is off, a mux
-  // selects nothing, or a crystal the board doesn't fit feeds it. `why` then
-  // says which.
   // Frequencies are exact fractions inside the evaluator (400 MHz / 7 is a
   // real clock); hz is rounded to the nearest Hz, and exact says whether it
-  // needed no rounding.
+  // needed no rounding. Nothing when it has no clock: it is off, a mux
+  // selects nothing, or a crystal the board doesn't fit feeds it. `why` then
+  // says which.
   std::optional<int64_t> hz;
   bool exact = true;
   std::string why;
   // A PLL's phase-detector input, after refDivider (rounded).
   std::optional<int64_t> referenceHz;
+  // What its settings chose: a mux's input, and the factors it used
+  // (divide, refDivider, multiplier).
+  std::string selected;
+  std::map<std::string, int64_t> factors;
   std::shared_ptr<DeclarationNode> declaration;
 };
 
@@ -70,11 +73,37 @@ struct ClockTreeResult {
 // True when the hardware has a clockTree.
 bool hasClockTree(const ResolvedHardware &hw);
 
-// Evaluates the hardware's clockTree with its clockSettings. Fails on a
-// setting outside its node's limits, a frequency outside a node's min/max,
-// a setting for no node or with a key its node's kind doesn't take, a loop,
-// and a core clock that has no clock or is not a whole number of Hz.
+// Evaluates the hardware's clockTree with its clockSettings. First checks the
+// tree itself: every code its fields can hold fits them, encode lists match
+// their values (or a mux's inputs), no two written fields share a bit, and
+// every peripheral's clock names a node. Then fails on a setting outside its
+// node's limits, a frequency outside a node's min/max, a setting for no node
+// or with a key its node's kind doesn't take, a loop, and a core clock that
+// has no clock or is not a whole number of Hz.
 ClockTreeResult evaluateClockTree(const ResolvedHardware &hw);
+
+// One operation of starting the clocks.
+struct ClockOperation {
+  enum class Kind { Modify, Wait };
+  Kind kind = Kind::Modify;
+  int64_t address = 0;
+  uint64_t mask = 0;  // Modify: the bits cleared; Wait: the bits read
+  uint64_t value = 0; // Modify: the bits then set; Wait: what they must read
+  std::string reason; // "MainPll: on"
+};
+
+struct ClockStartPlan {
+  bool ok = false;
+  std::string error;
+  std::vector<ClockOperation> operations;
+};
+
+// The register operations that start the clocks, from the hardware's
+// clockSequence and the evaluated tree (which must be ok). A step for a node
+// that is not used, meaning no path leads to it from coreClock or from a
+// node that setDividers or selectInput names, does nothing.
+ClockStartPlan planClockStart(const ResolvedHardware &hw,
+                              const ClockTreeResult &tree);
 
 } // namespace strd
 

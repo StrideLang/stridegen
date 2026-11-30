@@ -25,6 +25,7 @@
 #include "stride/stridegen/hardwareresolver.hpp"
 #include "stride/utils/astfunctions.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 
@@ -223,7 +224,10 @@ TEST(ClockTree, WhatTheChipCannotDoIsAnError) {
   rigs.add("NoCrystal", "SaturnM7",
            "clockSettings: [clockSetting PllSource { select: Hse }]");
   rigs.add("Loop", "STM32F4Discovery", R"(
-    clockTree: [ mux PllSource { inputs: [Hsi, Hse, Sysclk] } ]
+    clockTree: [ mux PllSource {
+        inputs: [Hsi, Hse, Sysclk]
+        selectField: clockField { width: 2 encode: [0, 1, 2] }
+    } ]
     clockSettings: [ clockSetting PllSource { select: Sysclk } ])");
   HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
   resolver.addSearchDirectory(rigs.path());
@@ -270,4 +274,200 @@ TEST(ClockTree, SettingKeysAreChecked) {
                            "'multipler'") != std::string::npos;
   }
   EXPECT_TRUE(found);
+
+  // A clockField is typed, so a key it doesn't have is reported too.
+  rigs.add("FieldTypo", "STM32F4Discovery",
+           "clockTree: [divider PllQ { divide: clockField { widht: 4 } }]");
+  auto fieldTypo = resolver.resolve("", "FieldTypo", &error);
+  ASSERT_TRUE(fieldTypo.has_value()) << error;
+  found = false;
+  for (const auto &e : resolver.checkHardware(*fieldTypo)) {
+    found = found || e.message.find("clockField has no property 'widht'") !=
+                         std::string::npos;
+  }
+  EXPECT_TRUE(found);
+}
+
+namespace {
+
+// An operation as M(address, clear, set) or W(address, mask, value).
+struct Op {
+  char kind;
+  int64_t address;
+  uint64_t mask;
+  uint64_t value;
+  bool operator==(const Op &o) const {
+    return kind == o.kind && address == o.address && mask == o.mask &&
+           value == o.value;
+  }
+};
+
+std::ostream &operator<<(std::ostream &os, const Op &op) {
+  return os << op.kind << std::hex << "(0x" << op.address << ", 0x" << op.mask
+            << ", 0x" << op.value << ")" << std::dec;
+}
+
+std::vector<Op> operations(const HardwareResolver &resolver,
+                           const std::string &name, std::string &error) {
+  auto tree = evaluate(resolver, name);
+  if (!tree.ok) {
+    error = tree.error;
+    return {};
+  }
+  std::string resolveError;
+  auto hw = resolver.resolve("", name, &resolveError);
+  auto plan = planClockStart(*hw, tree);
+  if (!plan.ok) {
+    error = plan.error;
+    return {};
+  }
+  std::vector<Op> ops;
+  for (const auto &op : plan.operations) {
+    ops.push_back({op.kind == ClockOperation::Kind::Modify ? 'M' : 'W',
+                   op.address, op.mask, op.value});
+  }
+  return ops;
+}
+
+Op M(int64_t address, uint64_t clear, uint64_t set) {
+  return {'M', address, clear, set};
+}
+Op W(int64_t address, uint64_t mask, uint64_t value) {
+  return {'W', address, mask, value};
+}
+
+bool contains(const std::vector<Op> &ops, const Op &op) {
+  return std::find(ops.begin(), ops.end(), op) != ops.end();
+}
+
+} // namespace
+
+// The register writes the STM32 runtime's clock_init() made before the
+// clockSequence replaced it, write for write (RM0090 6.3, RM0444 5.4).
+TEST(ClockTree, Stm32SequencesMatchTheOldRuntime) {
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  std::string error;
+
+  // STM32F4: PWR's clock, VOS scale 1, the PLL (HSI / 16 * 336, P 2, Q 7),
+  // 5 wait states with PRFTEN | ICEN | DCEN, AHB 1, APB1 4, APB2 2, SYSCLK
+  // from the PLL. HSE is fitted but unused, so it is never started.
+  const std::vector<Op> f4 = {
+      M(0x40023840, 0, 0x10000000),          W(0x40023840, 0x10000000, 0x10000000),
+      M(0x40007000, 0xC000, 0x4000),
+      M(0x40023800, 0x01000000, 0),          W(0x40023800, 0x02000000, 0),
+      M(0x40023804, 0x0F437FFF, 0x07005410),
+      M(0x40023800, 0, 0x01000000),          W(0x40023800, 0x02000000, 0x02000000),
+      M(0x40023C00, 0x70F, 0x705),           W(0x40023C00, 0xF, 0x5),
+      M(0x40023808, 0xFCF0, 0x9400),
+      M(0x40023808, 0x3, 0x2),               W(0x40023808, 0xC, 0x8)};
+  EXPECT_EQ(operations(resolver, "STM32F4Discovery", error), f4) << error;
+
+  // STM32G0: wait states first (2, PRFTEN | ICEN), then the PLL with P and
+  // Q off and R on at 2, HSISYS, AHB and APB at 1, SYSCLK from PLLRCLK. The
+  // board's HSE signal may not be wired, and nothing waits for it.
+  const std::vector<Op> g0 = {
+      M(0x40022000, 0x307, 0x302),           W(0x40022000, 0x7, 0x2),
+      M(0x40021000, 0x01000000, 0),          W(0x40021000, 0x02000000, 0),
+      M(0x4002100C, 0xF1017F73, 0x30000802),
+      M(0x40021000, 0, 0x01000000),          W(0x40021000, 0x02000000, 0x02000000),
+      M(0x40021000, 0x3800, 0),
+      M(0x40021008, 0x7F00, 0),
+      M(0x40021008, 0x7, 0x2),               W(0x40021008, 0x38, 0x10)};
+  EXPECT_EQ(operations(resolver, "NucleoG0B1RE", error), g0) << error;
+
+  // STM32F7 at 216 MHz: VOS scale 1 (0xC000), N 432 and Q 9, over-drive
+  // (above 180 MHz), 7 wait states with PRFTEN | ARTEN.
+  auto f7 = operations(resolver, "STM32F746GDiscovery", error);
+  ASSERT_FALSE(f7.empty()) << error;
+  EXPECT_TRUE(contains(f7, M(0x40007000, 0xC000, 0xC000)));
+  EXPECT_TRUE(contains(f7, M(0x40023804, 0x0F437FFF, 0x09006C10)));
+  const std::vector<Op> overDrive = {
+      M(0x40007000, 0x10000, 0x10000), W(0x40007004, 0x10000, 0x10000),
+      M(0x40007000, 0x20000, 0x20000), W(0x40007004, 0x20000, 0x20000)};
+  auto at = std::search(f7.begin(), f7.end(), overDrive.begin(),
+                        overDrive.end());
+  ASSERT_NE(at, f7.end()) << "no over-drive steps";
+  // ... after the PLL locks and before the wait states.
+  auto locked = std::find(f7.begin(), f7.end(),
+                          W(0x40023800, 0x02000000, 0x02000000));
+  auto flash = std::find(f7.begin(), f7.end(), M(0x40023C00, 0x30F, 0x307));
+  EXPECT_TRUE(locked < at && at < flash);
+}
+
+TEST(ClockTree, CrystalsStartOnlyWhenUsed) {
+  Rigs rigs;
+  rigs.add("CrystalG0", "NucleoG0B1RE", R"(
+    clockSettings: [
+        clockSetting PllSource { select: Hse },
+        clockSetting MainPll { multiplier: 16 }
+    ])");
+  rigs.add("CrystalF4", "STM32F4Discovery", R"(
+    clockSettings: [
+        clockSetting PllSource { select: Hse },
+        clockSetting MainPll { refDivider: 8 }
+    ])");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+  std::string error;
+
+  // The ST-LINK's MCO is a clock signal: bypass, then on, then ready.
+  auto g0 = operations(resolver, "CrystalG0", error);
+  ASSERT_FALSE(g0.empty()) << error;
+  const std::vector<Op> start = {M(0x40021000, 0, 0x40000),
+                                 M(0x40021000, 0, 0x10000),
+                                 W(0x40021000, 0x20000, 0x20000)};
+  EXPECT_NE(std::search(g0.begin(), g0.end(), start.begin(), start.end()),
+            g0.end());
+  EXPECT_TRUE(contains(g0, M(0x4002100C, 0xF1017F73, 0x30001003)));
+
+  // A crystal: no bypass; PLLSRC is HSE and M is 8.
+  auto f4 = operations(resolver, "CrystalF4", error);
+  ASSERT_FALSE(f4.empty()) << error;
+  EXPECT_FALSE(contains(f4, M(0x40023800, 0, 0x40000)));
+  EXPECT_TRUE(contains(f4, M(0x40023800, 0, 0x10000)));
+  EXPECT_TRUE(contains(f4, M(0x40023804, 0x0F437FFF, 0x07405408)));
+}
+
+TEST(ClockTree, TreeDataIsChecked) {
+  Rigs rigs;
+  rigs.add("Overlap", "STM32F4Discovery",
+           "clockTree: [divider PllQ { divide: clockField { shift: 16 } }]");
+  rigs.add("NarrowField", "NucleoG0B1RE",
+           "clockTree: [divider PllR { divide: clockField { width: 2 } }]");
+  rigs.add("ShortEncode", "STM32F4Discovery", R"(
+    clockTree: [
+        oscillator Extra { frequency: 1000000 },
+        mux Sysclk { inputs: [Extra] }
+    ])");
+  rigs.add("UnknownClock", "STM32F4Discovery",
+           "peripherals: [uart USART2 { clock: Pclk9 }]");
+  rigs.add("TooFast", "STM32F4Discovery", R"(
+    clockTree: [
+        mux Sysclk { max: 200000000 },
+        divider Hclk { max: 200000000 },
+        divider Pclk1 { max: 50000000 },
+        divider Pclk2 { max: 100000000 }
+    ]
+    clock: 200000000
+    clockSettings: [clockSetting MainPll { multiplier: 400 }])");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  auto expectError = [&](const std::string &name, const std::string &text) {
+    std::string error;
+    auto ops = operations(resolver, name, error);
+    EXPECT_TRUE(ops.empty()) << name;
+    EXPECT_NE(error.find(text), std::string::npos) << name << ": " << error;
+  };
+  expectError("Overlap",
+              "PllP's divide and PllQ's divide share bits 0x30000 of "
+              "0x40023804");
+  expectError("NarrowField", "PllR's divide (2 bits at 0x4002100C bit 29) "
+                             "can't hold the code 7 for 8");
+  expectError("ShortEncode", "Sysclk's selectField has 3 codes in encode for "
+                             "4 inputs");
+  expectError("UnknownClock",
+              "USART2's clock Pclk9 is not a node of clockTree");
+  expectError("TooFast", "TooFast: Hclk runs at 200 MHz, faster than "
+                         "setWaitStates allows (up to 168 MHz)");
 }

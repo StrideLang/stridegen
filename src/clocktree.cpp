@@ -40,6 +40,13 @@ std::optional<int64_t> intOf(const ASTNode &node) {
   return std::nullopt;
 }
 
+std::optional<bool> switchOf(const ASTNode &node) {
+  if (node && node->getNodeType() == AST::Switch) {
+    return std::static_pointer_cast<ValueNode>(node)->getSwitchValue();
+  }
+  return std::nullopt;
+}
+
 std::shared_ptr<DeclarationNode> asDeclaration(const ASTNode &node) {
   if (node && node->getNodeType() == AST::Declaration) {
     return std::static_pointer_cast<DeclarationNode>(node);
@@ -47,7 +54,8 @@ std::shared_ptr<DeclarationNode> asDeclaration(const ASTNode &node) {
   return nullptr;
 }
 
-// A key of a record, anonymous ({ min: max: }) or named (a node's own min).
+// A key of a record, anonymous ({ min: max: }, clockField { ... }) or named
+// (a node's own min).
 ASTNode valueOf(const ASTNode &record, const std::string &key) {
   auto decl = asDeclaration(record);
   return decl ? decl->getPropertyValue(key) : nullptr;
@@ -58,6 +66,24 @@ std::vector<ASTNode> listItems(const ASTNode &node) {
     return node->getChildren();
   }
   return {};
+}
+
+std::vector<int64_t> intList(const ASTNode &node) {
+  std::vector<int64_t> values;
+  for (const auto &item : listItems(node)) {
+    if (auto v = intOf(item)) {
+      values.push_back(*v);
+    }
+  }
+  return values;
+}
+
+std::vector<std::string> nameList(const ASTNode &node) {
+  std::vector<std::string> names;
+  for (const auto &item : listItems(node)) {
+    names.push_back(ASTQuery::valueText(item));
+  }
+  return names;
 }
 
 // An exact frequency, num / den Hz. Dividers make fractions (400 MHz / 7),
@@ -99,7 +125,8 @@ std::string hz(const Rate &rate) {
   }
   const double value = double(rate.num) / double(rate.den);
   const char *unit = value >= 1e6 ? "MHz" : value >= 1e3 ? "kHz" : "Hz";
-  const double scaled = value >= 1e6 ? value / 1e6 : value >= 1e3 ? value / 1e3 : value;
+  const double scaled =
+      value >= 1e6 ? value / 1e6 : value >= 1e3 ? value / 1e3 : value;
   char text[48];
   std::snprintf(text, sizeof(text), "%.6f", scaled);
   std::string number = text;
@@ -110,12 +137,72 @@ std::string hz(const Rate &rate) {
   return number + " " + unit;
 }
 
+std::string hex(uint64_t value) {
+  char text[24];
+  std::snprintf(text, sizeof(text), "0x%llX", (unsigned long long)value);
+  return text;
+}
+
 std::string joined(const std::vector<std::string> &items) {
   std::string text;
   for (const auto &item : items) {
     text += (text.empty() ? "" : ", ") + item;
   }
   return text;
+}
+
+// A register field, from a clockField with register: shift: width:.
+struct Field {
+  int64_t address = 0;
+  int shift = 0;
+  int width = 0;
+  uint64_t mask() const {
+    return (width >= 64 ? ~0ull : ((1ull << width) - 1)) << shift;
+  }
+  bool fits(int64_t code) const {
+    return code >= 0 && (width >= 63 || code < (int64_t(1) << width));
+  }
+  std::string describe() const {
+    return std::to_string(width) + (width == 1 ? " bit" : " bits") + " at " +
+           hex(address) + " bit " + std::to_string(shift);
+  }
+};
+
+std::optional<Field> fieldOf(const ASTNode &record) {
+  auto address = intOf(valueOf(record, "register"));
+  if (!address) {
+    return std::nullopt;
+  }
+  Field f;
+  f.address = *address;
+  f.shift = int(intOf(valueOf(record, "shift")).value_or(0));
+  f.width = int(intOf(valueOf(record, "width")).value_or(0));
+  return f;
+}
+
+// A { register: bit: } record as a one-bit field.
+std::optional<Field> bitOf(const ASTNode &record) {
+  auto address = intOf(valueOf(record, "register"));
+  auto bit = intOf(valueOf(record, "bit"));
+  if (!address || !bit) {
+    return std::nullopt;
+  }
+  return Field{*address, int(*bit), 1};
+}
+
+// A value's code in a clockField: encode[i] for values[i], else value -
+// offset.
+std::optional<int64_t> codeFor(const ASTNode &record, int64_t value) {
+  const auto values = intList(valueOf(record, "values"));
+  const auto encode = intList(valueOf(record, "encode"));
+  if (!encode.empty()) {
+    auto it = std::find(values.begin(), values.end(), value);
+    if (it == values.end()) {
+      return std::nullopt;
+    }
+    return encode[size_t(it - values.begin())];
+  }
+  return value - intOf(valueOf(record, "offset")).value_or(0);
 }
 
 // The keys a setting may give for each kind of node.
@@ -130,13 +217,24 @@ const std::map<std::string, std::set<std::string>> &settingKeys() {
   return keys;
 }
 
+// The clockField properties of each kind of node.
+std::vector<std::string> factorKeys(const std::string &kind) {
+  if (kind == "pll") {
+    return {"refDivider", "multiplier"};
+  }
+  if (kind == "divider") {
+    return {"divide"};
+  }
+  return {};
+}
+
 class Evaluator {
 public:
   Evaluator(const ResolvedHardware &hw, ClockTreeResult &result)
       : m_hw(hw), m_result(result) {}
 
   bool run() {
-    if (!collect()) {
+    if (!collect() || !checkFields() || !checkConsumers()) {
       return false;
     }
     for (size_t i = 0; i < m_result.nodes.size(); ++i) {
@@ -172,9 +270,7 @@ private:
                     "or mux");
       }
       if (node.kind == "mux") {
-        for (const auto &input : listItems(decl->getPropertyValue("inputs"))) {
-          node.inputs.push_back(ASTQuery::valueText(input));
-        }
+        node.inputs = nameList(decl->getPropertyValue("inputs"));
       } else if (node.kind == "pll" || node.kind == "divider") {
         node.inputs.push_back(
             ASTQuery::valueText(decl->getPropertyValue("input")));
@@ -218,6 +314,131 @@ private:
     return true;
   }
 
+  // The tree's own data, whatever the settings: every code a field can be
+  // given fits it, encode lists match, and no two written fields share a bit.
+  bool checkFields() {
+    struct Written {
+      Field field;
+      std::string what;
+    };
+    std::vector<Written> written;
+    auto add = [&](const std::optional<Field> &f, const std::string &what) {
+      if (f) {
+        written.push_back({*f, what});
+      }
+    };
+    for (const auto &node : m_result.nodes) {
+      const auto &decl = node.declaration;
+      for (const auto &key : factorKeys(node.kind)) {
+        auto record = decl->getPropertyValue(key);
+        const std::string what = node.name + "'s " + key;
+        if (!checkFactorField(record, what)) {
+          return false;
+        }
+        add(fieldOf(record), what);
+      }
+      if (node.kind == "mux") {
+        auto select = decl->getPropertyValue("selectField");
+        auto status = decl->getPropertyValue("statusField");
+        for (const auto &[record, what] :
+             {std::pair{select, node.name + "'s selectField"},
+              std::pair{status, node.name + "'s statusField"}}) {
+          if (!record) {
+            continue;
+          }
+          const auto encode = intList(valueOf(record, "encode"));
+          if (record == select && encode.size() != node.inputs.size()) {
+            return fail(what + " has " + std::to_string(encode.size()) +
+                        " codes in encode for " +
+                        std::to_string(node.inputs.size()) +
+                        " inputs; give one code per input");
+          }
+          auto f = fieldOf(record);
+          if (!f || f->width <= 0) {
+            return fail(what + " needs register:, shift: and width:");
+          }
+          const auto &codes =
+              encode.empty() ? intList(valueOf(select, "encode")) : encode;
+          for (size_t i = 0; i < codes.size(); ++i) {
+            if (!f->fits(codes[i])) {
+              return fail(what + " (" + f->describe() +
+                          ") can't hold the code " +
+                          std::to_string(codes[i]) + " for " +
+                          (i < node.inputs.size() ? node.inputs[i] : "?"));
+            }
+          }
+        }
+        add(fieldOf(select), node.name + "'s selectField");
+      }
+      add(bitOf(decl->getPropertyValue("enableBit")),
+          node.name + "'s enableBit");
+      add(bitOf(decl->getPropertyValue("bypassBit")),
+          node.name + "'s bypassBit");
+    }
+    for (size_t i = 0; i < written.size(); ++i) {
+      for (size_t j = i + 1; j < written.size(); ++j) {
+        const auto &a = written[i], &b = written[j];
+        const uint64_t shared = a.field.mask() & b.field.mask();
+        if (a.field.address == b.field.address && shared) {
+          return fail(a.what + " and " + b.what + " share bits " +
+                      hex(shared) + " of " + hex(a.field.address));
+        }
+      }
+    }
+    return true;
+  }
+
+  bool checkFactorField(const ASTNode &record, const std::string &what) {
+    if (!record) {
+      return true;
+    }
+    const auto values = intList(valueOf(record, "values"));
+    const auto encode = intList(valueOf(record, "encode"));
+    if (!encode.empty() && encode.size() != values.size()) {
+      return fail(what + " has " + std::to_string(encode.size()) +
+                  " codes in encode for " + std::to_string(values.size()) +
+                  " values; give one code per value");
+    }
+    auto f = fieldOf(record);
+    if (!f) {
+      return true; // described only: nothing writes it
+    }
+    if (f->width <= 0) {
+      return fail(what + " has a register but no width");
+    }
+    std::vector<int64_t> allowed = values;
+    if (allowed.empty()) {
+      for (const char *key : {"min", "max"}) {
+        if (auto v = intOf(valueOf(record, key))) {
+          allowed.push_back(*v);
+        }
+      }
+    }
+    for (int64_t value : allowed) {
+      auto code = codeFor(record, value);
+      if (!code || !f->fits(*code)) {
+        return fail(what + " (" + f->describe() + ") can't hold the code " +
+                    (code ? std::to_string(*code) : std::string("?")) +
+                    " for " + std::to_string(value));
+      }
+    }
+    return true;
+  }
+
+  // Every peripheral that names its clock names a node of the tree.
+  bool checkConsumers() {
+    if (m_result.nodes.empty()) {
+      return true;
+    }
+    for (const auto &p : m_hw.peripherals()) {
+      if (!p.clock.empty() && !m_index.count(p.clock)) {
+        return fail(p.name + "'s clock " + p.clock +
+                    " is not a node of clockTree");
+      }
+    }
+    return true;
+  }
+
   ASTNode setting(const ClockNode &node, const std::string &key) const {
     auto it = m_settings.find(node.name);
     return it == m_settings.end() ? nullptr
@@ -226,7 +447,7 @@ private:
 
   // A factor's setting, checked against its limits { min: max: values: }.
   // Fails when it is missing or outside them.
-  bool factor(const ClockNode &node, const std::string &key, int64_t &out) {
+  bool factor(ClockNode &node, const std::string &key, int64_t &out) {
     auto limits = node.declaration->getPropertyValue(key);
     auto value = intOf(setting(node, key));
     if (!value) {
@@ -241,21 +462,20 @@ private:
                   ", outside " + (min ? std::to_string(*min) : "0") + " to " +
                   (max ? std::to_string(*max) : "any"));
     }
-    if (auto values = valueOf(limits, "values")) {
+    const auto values = intList(valueOf(limits, "values"));
+    if (!values.empty() &&
+        std::find(values.begin(), values.end(), out) == values.end()) {
       std::vector<std::string> allowed;
-      bool found = false;
-      for (const auto &item : listItems(values)) {
-        allowed.push_back(ASTQuery::valueText(item));
-        found = found || intOf(item) == out;
+      for (int64_t v : values) {
+        allowed.push_back(std::to_string(v));
       }
-      if (!found) {
-        return fail(node.name + "'s " + key + " is " + std::to_string(out) +
-                    ", not one of " + joined(allowed));
-      }
+      return fail(node.name + "'s " + key + " is " + std::to_string(out) +
+                  ", not one of " + joined(allowed));
     }
     if (out <= 0) {
       return fail(node.name + "'s " + key + " must be positive");
     }
+    node.factors[key] = out;
     return true;
   }
 
@@ -315,9 +535,7 @@ private:
   bool compute(size_t index) {
     ClockNode &node = m_result.nodes[index];
     std::optional<Rate> &out = m_rates[index];
-    auto enable = setting(node, "enable");
-    if (enable && enable->getNodeType() == AST::Switch &&
-        !std::static_pointer_cast<ValueNode>(enable)->getSwitchValue()) {
+    if (switchOf(setting(node, "enable")) == false) {
       node.why = node.name + " is off (clockSetting " + node.name +
                  " { enable: off })";
       return true;
@@ -352,6 +570,7 @@ private:
                     ", which is not one of its inputs (" +
                     joined(node.inputs) + ")");
       }
+      node.selected = picked;
       out = input(node, picked, failed);
     } else if (node.kind == "divider") {
       auto in = input(node, node.inputs[0], failed);
@@ -425,6 +644,391 @@ private:
   std::map<std::string, std::shared_ptr<DeclarationNode>> m_settings;
 };
 
+// Turns a clockSequence into register operations.
+class Planner {
+public:
+  Planner(const ResolvedHardware &hw, const ClockTreeResult &tree,
+          ClockStartPlan &plan)
+      : m_hw(hw), m_tree(tree), m_plan(plan) {}
+
+  bool run() {
+    if (!m_tree.ok) {
+      return fail("the clock tree has errors: " + m_tree.error);
+    }
+    const auto steps = listItems(m_hw.property("clockSequence"));
+    markUsed(m_tree.coreClock);
+    findRoots(steps);
+    for (const auto &step : steps) {
+      if (!run(step)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+private:
+  // Writes to one register within a step, merged into one read-modify-write.
+  struct Pending {
+    std::vector<int64_t> order;
+    std::map<int64_t, std::pair<uint64_t, uint64_t>> bits; // clear, set
+    std::map<int64_t, std::vector<std::string>> labels;     // what wrote it
+    void write(const Field &f, int64_t code, const std::string &label) {
+      auto &entry = slot(f.address);
+      entry.first |= f.mask();
+      entry.second = (entry.second & ~f.mask()) | (uint64_t(code) << f.shift);
+      auto &names = labels[f.address];
+      if (std::find(names.begin(), names.end(), label) == names.end()) {
+        names.push_back(label);
+      }
+    }
+    void writeBit(const Field &f, bool on, const std::string &label) {
+      write(f, on ? 1 : 0, label);
+    }
+    std::pair<uint64_t, uint64_t> &slot(int64_t address) {
+      if (!bits.count(address)) {
+        order.push_back(address);
+      }
+      return bits[address];
+    }
+  };
+
+  bool fail(const std::string &message) {
+    m_plan.error = m_hw.name() + ": " + message;
+    return false;
+  }
+
+  void modify(int64_t address, uint64_t clear, uint64_t set,
+              const std::string &reason) {
+    m_plan.operations.push_back(
+        {ClockOperation::Kind::Modify, address, clear, set, reason});
+  }
+  void wait(int64_t address, uint64_t mask, uint64_t value,
+            const std::string &reason) {
+    m_plan.operations.push_back(
+        {ClockOperation::Kind::Wait, address, mask, value, reason});
+  }
+  // One read-modify-write per register, named after what it writes.
+  void flush(const Pending &pending) {
+    for (int64_t address : pending.order) {
+      const auto &[clear, set] = pending.bits.at(address);
+      modify(address, clear, set, joined(pending.labels.at(address)));
+    }
+  }
+
+  // The nodes a clock reaches the core or a named divider or mux through:
+  // each mux's selected input, each pll's and divider's input.
+  void markUsed(const std::string &name) {
+    const ClockNode *node = m_tree.node(name);
+    if (!node || !node->hz || !m_used.insert(name).second) {
+      return;
+    }
+    if (node->kind == "mux") {
+      markUsed(node->selected);
+    } else {
+      for (const auto &input : node->inputs) {
+        markUsed(input);
+      }
+    }
+  }
+
+  void findRoots(const std::vector<ASTNode> &steps) {
+    for (const auto &step : steps) {
+      auto decl = asDeclaration(step);
+      if (!decl) {
+        continue;
+      }
+      const std::string &type = decl->getEntityType();
+      if (type == "setDividers") {
+        for (const auto &name : nameList(decl->getPropertyValue("nodes"))) {
+          markUsed(name);
+        }
+      } else if (type == "selectInput") {
+        markUsed(ASTQuery::valueText(decl->getPropertyValue("node")));
+      } else if (type == "whenFaster") {
+        findRoots(listItems(decl->getPropertyValue("steps")));
+      }
+    }
+  }
+
+  const ClockNode *node(const std::shared_ptr<DeclarationNode> &step,
+                        const std::string &key,
+                        const std::vector<std::string> &kinds) {
+    const std::string name = ASTQuery::valueText(step->getPropertyValue(key));
+    const ClockNode *n = m_tree.node(name);
+    if (!n) {
+      fail(step->getEntityType() + "'s " + key + " " +
+           (name.empty() ? std::string("is missing")
+                         : name + " is not a node of clockTree"));
+      return nullptr;
+    }
+    if (std::find(kinds.begin(), kinds.end(), n->kind) == kinds.end()) {
+      fail(step->getEntityType() + " " + name + ": " + name + " is a " +
+           n->kind + ", not " + joined(kinds));
+      return nullptr;
+    }
+    return n;
+  }
+
+  bool used(const ClockNode &n) const { return m_used.count(n.name) > 0; }
+
+  // A factor's code in its field.
+  bool factorCode(const ClockNode &n, const std::string &key,
+                  Pending &pending, const std::string &label = "") {
+    auto record = n.declaration->getPropertyValue(key);
+    auto value = n.factors.find(key);
+    if (!record || value == n.factors.end()) {
+      return true;
+    }
+    auto f = fieldOf(record);
+    if (!f) {
+      return fail(n.name + "'s " + key +
+                  " has no register: give clockField { register: shift: "
+                  "width: }");
+    }
+    auto code = codeFor(record, value->second);
+    if (!code || !f->fits(*code)) {
+      return fail(n.name + "'s " + key + " " + std::to_string(value->second) +
+                  " has no code that fits " + f->describe());
+    }
+    pending.write(*f, *code, label.empty() ? n.name : label);
+    return true;
+  }
+
+  bool selectCode(const ClockNode &n, Pending &pending, int64_t &code,
+                  std::optional<Field> &status, const std::string &label) {
+    auto record = n.declaration->getPropertyValue("selectField");
+    auto f = fieldOf(record);
+    if (!f) {
+      return fail(n.name + " has no selectField to write its choice to");
+    }
+    const auto encode = intList(valueOf(record, "encode"));
+    auto it = std::find(n.inputs.begin(), n.inputs.end(), n.selected);
+    code = encode[size_t(it - n.inputs.begin())];
+    pending.write(*f, code, label);
+    status = fieldOf(n.declaration->getPropertyValue("statusField"));
+    return true;
+  }
+
+  std::optional<Field> bit(const ClockNode &n, const std::string &key) {
+    return bitOf(n.declaration->getPropertyValue(key));
+  }
+
+  bool run(const ASTNode &item) {
+    auto step = asDeclaration(item);
+    if (!step) {
+      return fail("clockSequence holds something that is not a step");
+    }
+    const std::string &type = step->getEntityType();
+    if (type == "startClock") {
+      const ClockNode *n = node(step, "node", {"oscillator", "crystalInput"});
+      if (!n) {
+        return false;
+      }
+      if (!used(*n)) {
+        return true;
+      }
+      if (switchOf(n->declaration->getPropertyValue("bypass")) == true) {
+        auto b = bit(*n, "bypassBit");
+        if (!b) {
+          return fail(n->name + " is bypassed but has no bypassBit");
+        }
+        modify(b->address, 0, b->mask(), n->name + ": take a clock signal");
+      }
+      if (auto e = bit(*n, "enableBit")) {
+        modify(e->address, 0, e->mask(), n->name + ": on");
+      }
+      if (auto r = bit(*n, "readyBit")) {
+        wait(r->address, r->mask(), r->mask(), n->name + ": wait until ready");
+      }
+      return true;
+    }
+    if (type == "configurePll") {
+      const ClockNode *n = node(step, "node", {"pll"});
+      if (!n) {
+        return false;
+      }
+      if (!used(*n)) {
+        return true;
+      }
+      auto e = bit(*n, "enableBit");
+      auto r = bit(*n, "readyBit");
+      if (!e || !r) {
+        return fail(n->name + " needs an enableBit and a readyBit to be "
+                              "configured");
+      }
+      modify(e->address, e->mask(), 0, n->name + ": off");
+      wait(r->address, r->mask(), 0, n->name + ": wait until stopped");
+      Pending pending;
+      if (!factorCode(*n, "refDivider", pending) ||
+          !factorCode(*n, "multiplier", pending)) {
+        return false;
+      }
+      for (const auto &name : nameList(step->getPropertyValue("with"))) {
+        const ClockNode *w = m_tree.node(name);
+        if (!w || (w->kind != "mux" && w->kind != "divider")) {
+          return fail("configurePll " + n->name + " with " + name +
+                      ": not a mux or divider of clockTree");
+        }
+        if (w->kind == "mux") {
+          int64_t code = 0;
+          std::optional<Field> status;
+          if (w->hz &&
+              !selectCode(*w, pending, code, status,
+                          w->name + " " + w->selected)) {
+            return false;
+          }
+          continue;
+        }
+        auto enable = bit(*w, "enableBit");
+        if (w->hz) {
+          if (!factorCode(*w, "divide", pending)) {
+            return false;
+          }
+          if (enable) {
+            pending.writeBit(*enable, true, w->name);
+          }
+        } else if (enable) {
+          pending.writeBit(*enable, false, w->name + " off");
+        }
+      }
+      flush(pending);
+      modify(e->address, 0, e->mask(), n->name + ": on");
+      wait(r->address, r->mask(), r->mask(), n->name + ": wait until locked");
+      return true;
+    }
+    if (type == "setDividers") {
+      Pending pending;
+      for (const auto &name : nameList(step->getPropertyValue("nodes"))) {
+        const ClockNode *n = m_tree.node(name);
+        if (!n || n->kind != "divider") {
+          return fail("setDividers " + name + ": not a divider of clockTree");
+        }
+        if (n->hz) {
+          const std::string label =
+              name + " / " + std::to_string(n->factors.at("divide"));
+          if (!factorCode(*n, "divide", pending, label)) {
+            return false;
+          }
+        }
+      }
+      flush(pending);
+      return true;
+    }
+    if (type == "selectInput") {
+      const ClockNode *n = node(step, "node", {"mux"});
+      if (!n) {
+        return false;
+      }
+      if (!n->hz) {
+        return true;
+      }
+      Pending pending;
+      int64_t code = 0;
+      std::optional<Field> status;
+      if (!selectCode(*n, pending, code, status,
+                      n->name + ": " + n->selected)) {
+        return false;
+      }
+      flush(pending);
+      if (status) {
+        wait(status->address, status->mask(), uint64_t(code) << status->shift,
+             n->name + ": wait until it runs from " + n->selected);
+      }
+      return true;
+    }
+    if (type == "setWaitStates") {
+      const ClockNode *n = node(step, "clock",
+                                {"oscillator", "crystalInput", "pll",
+                                 "divider", "mux"});
+      if (!n) {
+        return false;
+      }
+      if (!n->hz) {
+        return fail("setWaitStates: " + n->name + " has no clock: " + n->why);
+      }
+      const auto upTo = intList(step->getPropertyValue("upTo"));
+      auto it = std::find_if(upTo.begin(), upTo.end(),
+                             [&](int64_t limit) { return *n->hz <= limit; });
+      if (it == upTo.end()) {
+        return fail(n->name + " runs at " + hz(*n->hz) +
+                    ", faster than setWaitStates allows (up to " +
+                    (upTo.empty() ? std::string("nothing")
+                                  : hz(upTo.back())) +
+                    ")");
+      }
+      const int64_t states = int64_t(it - upTo.begin());
+      auto f = fieldOf(step->getPropertyValue("field"));
+      if (!f || f->width <= 0 || !f->fits(states)) {
+        return fail("setWaitStates' field can't hold " +
+                    std::to_string(states) + " wait states");
+      }
+      const uint64_t also = uint64_t(
+          intOf(step->getPropertyValue("alsoSet")).value_or(0));
+      const uint64_t code = uint64_t(states) << f->shift;
+      modify(f->address, f->mask() | also, code | also,
+             "flash: " + std::to_string(states) + " wait states for " +
+                 hz(*n->hz));
+      wait(f->address, f->mask(), code, "flash: wait until they apply");
+      return true;
+    }
+    if (type == "enableClockGate") {
+      const std::string name =
+          ASTQuery::valueText(step->getPropertyValue("peripheral"));
+      auto p = m_hw.peripheral(name);
+      if (!p || !p->enableRegister) {
+        return fail("enableClockGate " + name +
+                    ": not a peripheral of the device with a clockGate");
+      }
+      const uint64_t mask = 1ull << p->enableBit;
+      modify(*p->enableRegister, 0, mask, name + ": clock on");
+      wait(*p->enableRegister, mask, mask, name + ": wait until on");
+      return true;
+    }
+    if (type == "writeRegister" || type == "waitRegister") {
+      auto address = intOf(step->getPropertyValue("register"));
+      auto mask = intOf(step->getPropertyValue("mask"));
+      auto value = intOf(step->getPropertyValue("value"));
+      if (!address || !mask || !value) {
+        return fail(type + " needs register:, mask: and value:");
+      }
+      const std::string meta =
+          ASTQuery::valueText(step->getPropertyValue("meta"));
+      if (type == "writeRegister") {
+        modify(*address, uint64_t(*mask), uint64_t(*value), meta);
+      } else {
+        wait(*address, uint64_t(*mask), uint64_t(*value), meta);
+      }
+      return true;
+    }
+    if (type == "whenFaster") {
+      const ClockNode *n = node(step, "clock",
+                                {"oscillator", "crystalInput", "pll",
+                                 "divider", "mux"});
+      auto above = intOf(step->getPropertyValue("above"));
+      if (!n || !above) {
+        return n ? fail("whenFaster needs above: <Hz>") : false;
+      }
+      if (n->hz && *n->hz > *above) {
+        for (const auto &inner : listItems(step->getPropertyValue("steps"))) {
+          if (!run(inner)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    return fail("clockSequence has a step '" + type +
+                "' it doesn't know (startClock, configurePll, setDividers, "
+                "selectInput, setWaitStates, enableClockGate, writeRegister, "
+                "waitRegister, whenFaster)");
+  }
+
+  const ResolvedHardware &m_hw;
+  const ClockTreeResult &m_tree;
+  ClockStartPlan &m_plan;
+  std::set<std::string> m_used;
+};
+
 } // namespace
 
 const ClockNode *ClockTreeResult::node(const std::string &name) const {
@@ -450,6 +1054,14 @@ ClockTreeResult evaluateClockTree(const ResolvedHardware &hw) {
   Evaluator evaluator(hw, result);
   result.ok = evaluator.run();
   return result;
+}
+
+ClockStartPlan planClockStart(const ResolvedHardware &hw,
+                              const ClockTreeResult &tree) {
+  ClockStartPlan plan;
+  Planner planner(hw, tree, plan);
+  plan.ok = planner.run();
+  return plan;
 }
 
 } // namespace strd

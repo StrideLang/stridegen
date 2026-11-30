@@ -809,7 +809,7 @@ std::vector<Peripheral> ResolvedHardware::peripherals() const {
     p.kind = decl->getEntityType();
     p.base = intOf(decl->getCompilerProperty("_at"));
     p.ip = ASTQuery::valueText(decl->getPropertyValue("ip"));
-    p.bus = ASTQuery::valueText(decl->getPropertyValue("bus"));
+    p.clock = ASTQuery::valueText(decl->getPropertyValue("clock"));
     if (auto enable = decl->getPropertyValue("clockGate")) {
       p.enableRegister = intOf(ASTQuery::recordValue(enable, "register"));
       p.enableBit = static_cast<int>(
