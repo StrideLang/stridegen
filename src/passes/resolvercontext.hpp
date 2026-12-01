@@ -31,6 +31,8 @@ struct ResolverContext {
   std::string striderootDir;
   PlatformPolicyManager policyManager;
   FeatureConfig featureConfig;
+  ComponentDiscoveryOptions componentOpts;
+  std::vector<std::string> extraIncludePaths;
   std::vector<LangError> errors;
   bool hardwareResolved = false;
   std::optional<ResolvedHardware> resolvedHardware;

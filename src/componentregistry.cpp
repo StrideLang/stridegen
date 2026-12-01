@@ -56,23 +56,33 @@ std::vector<std::string> splitSearchPath(const std::string &raw) {
 
 } // namespace
 
-std::string ComponentRegistry::defaultUserComponentsDir() {
+std::string ComponentRegistry::defaultUserStrideDir() {
+  if (const char *strideHome = std::getenv("STRIDE_HOME")) {
+    if (*strideHome != '\0') {
+      return std::filesystem::path(strideHome).generic_string();
+    }
+  }
 #if defined(_WIN32)
   if (const char *localApp = std::getenv("LOCALAPPDATA")) {
-    return (std::filesystem::path(localApp) / "Stride" / "components")
-        .generic_string();
+    return (std::filesystem::path(localApp) / "Stride").generic_string();
   }
   if (const char *userProfile = std::getenv("USERPROFILE")) {
-    return (std::filesystem::path(userProfile) / ".stride" / "components")
-        .generic_string();
+    return (std::filesystem::path(userProfile) / ".stride").generic_string();
   }
 #else
   if (const char *home = std::getenv("HOME")) {
-    return (std::filesystem::path(home) / ".stride" / "components")
-        .generic_string();
+    return (std::filesystem::path(home) / ".stride").generic_string();
   }
 #endif
   return {};
+}
+
+std::string ComponentRegistry::defaultUserComponentsDir() {
+  std::string base = defaultUserStrideDir();
+  if (base.empty()) {
+    return {};
+  }
+  return (std::filesystem::path(base) / "components").generic_string();
 }
 
 std::string
@@ -242,6 +252,20 @@ bool ComponentRegistry::discover(const ComponentDiscoveryOptions &opts,
     scanSearchRoot(p, errors);
   }
 
+  for (const auto &explicitSpec : opts.explicitComponents) {
+    if (explicitSpec.empty()) {
+      continue;
+    }
+    std::error_code ec;
+    if (std::filesystem::exists(explicitSpec, ec) &&
+        std::filesystem::is_directory(explicitSpec, ec)) {
+      std::string err;
+      if (!addComponentDir(explicitSpec, err) && errors) {
+        errors->push_back(err);
+      }
+    }
+  }
+
   return errors ? errors->empty() : true;
 }
 
@@ -287,6 +311,25 @@ std::vector<ComponentManifest> ComponentRegistry::hardwareComponents() const {
   std::map<std::string, ComponentManifest> latestByName;
   for (const auto &comp : m_components) {
     if (!comp.providesHardware()) {
+      continue;
+    }
+    auto it = latestByName.find(comp.name);
+    if (it == latestByName.end() ||
+        compareVersions(comp.version, it->second.version) > 0) {
+      latestByName[comp.name] = comp;
+    }
+  }
+  std::vector<ComponentManifest> out;
+  for (auto &kv : latestByName) {
+    out.push_back(std::move(kv.second));
+  }
+  return out;
+}
+
+std::vector<ComponentManifest> ComponentRegistry::frameworkComponents() const {
+  std::map<std::string, ComponentManifest> latestByName;
+  for (const auto &comp : m_components) {
+    if (!comp.providesFramework()) {
       continue;
     }
     auto it = latestByName.find(comp.name);

@@ -22,6 +22,7 @@
 #include "gtest/gtest.h"
 
 #include "stride/stridegen/hardwareresolver.hpp"
+#include "stride/stridegen/clocktree.hpp"
 #include "stride/utils/astfunctions.h"
 
 #include <algorithm>
@@ -85,7 +86,9 @@ TEST(HardwareResolver, UnoResolvesBoardDeviceCore) {
   EXPECT_EQ(uno->recordString("types", "real"), "Float32");
   // From the device.
   EXPECT_EQ(uno->stringProperty("cpu"), "atmega328p");
-  EXPECT_EQ(uno->intProperty("clock"), 16000000);
+  // The core clock comes from the clock tree: the board's 16 MHz crystal.
+  EXPECT_FALSE(uno->intProperty("clock").has_value());
+  EXPECT_EQ(coreClock(*uno).hz, 16000000);
   EXPECT_EQ(uno->nameListProperty("ports"),
             (std::vector<std::string>{"PortB", "PortC", "PortD"}));
   EXPECT_EQ(uno->entryInt("ports", "PortB", "output"), 37);

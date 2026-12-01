@@ -122,7 +122,7 @@ bool parseComponentKindNode(const ASTNode &node, ComponentKind &out,
             ASTQuery::valueText(node) + "')";
     return false;
   }
-  if (name == "Code") {
+  if (name == "Code" || name == "Library") {
     out = ComponentKind::Code;
     return true;
   }
@@ -134,8 +134,16 @@ bool parseComponentKindNode(const ASTNode &node, ComponentKind &out,
     out = ComponentKind::Hybrid;
     return true;
   }
+  if (name == "Framework") {
+    out = ComponentKind::Framework;
+    return true;
+  }
+  if (name == "Toolchain") {
+    out = ComponentKind::Toolchain;
+    return true;
+  }
   error = "Unknown ComponentKind '" + name +
-          "'; expected Code, Hardware, or Hybrid";
+          "'; expected Code, Library, Hardware, Hybrid, Framework, or Toolchain";
   return false;
 }
 
@@ -157,6 +165,10 @@ const char *componentKindName(ComponentKind kind) {
     return "ComponentKind::Hardware";
   case ComponentKind::Hybrid:
     return "ComponentKind::Hybrid";
+  case ComponentKind::Framework:
+    return "ComponentKind::Framework";
+  case ComponentKind::Toolchain:
+    return "ComponentKind::Toolchain";
   }
   return "ComponentKind::Code";
 }
@@ -171,6 +183,10 @@ std::string ComponentManifest::hardwareDir() const {
 
 std::string ComponentManifest::platformsDir() const {
   return (std::filesystem::path(rootDir) / "platforms").generic_string();
+}
+
+std::string ComponentManifest::systemsDir() const {
+  return (std::filesystem::path(rootDir) / "systems").generic_string();
 }
 
 std::string ComponentManifest::frameworksDir() const {
@@ -323,33 +339,120 @@ bool parseComponentManifest(const std::string &manifestPath,
     }
   }
 
-  // Validate dependencies: must be a list of `componentRequirement` entities.
-  if (auto depsNode = manifestDecl->getPropertyValue("dependencies")) {
-    if (depsNode->getNodeType() != AST::List) {
-      error = "Component.stride 'dependencies' must be a list of "
-              "componentRequirement entities";
+  auto parseComponentReqList =
+      [&](const ASTNode &listNode, const char *fieldName,
+          std::vector<ComponentRequirement> &target) -> bool {
+    if (!listNode) {
+      return true;
+    }
+    if (listNode->getNodeType() != AST::List) {
+      error = std::string("Component.stride '") + fieldName +
+              "' must be a list of componentRequirement entities";
       return false;
     }
-    for (const auto &item : depsNode->getChildren()) {
+    for (const auto &item : listNode->getChildren()) {
       if (!item || item->getNodeType() != AST::Declaration ||
           std::static_pointer_cast<DeclarationNode>(item)->getEntityType() !=
               "componentRequirement") {
-        error = "Component.stride 'dependencies' only accepts "
-                "'componentRequirement' entities";
+        error = std::string("Component.stride '") + fieldName +
+                "' only accepts 'componentRequirement' entities";
         return false;
       }
       auto depDecl = std::static_pointer_cast<DeclarationNode>(item);
       ComponentRequirement req;
       req.name = stringValueOf(depDecl->getPropertyValue("name"));
       if (req.name.empty()) {
+        req.name = stringValueOf(depDecl->getPropertyValue("component"));
+      }
+      if (req.name.empty()) {
         req.name = depDecl->getName();
       }
       if (req.name.empty()) {
-        error = "componentRequirement must specify 'name'";
+        error = "componentRequirement must specify 'name' or 'component'";
         return false;
       }
       req.version = readVersionRequirement(depDecl);
-      out.dependencies.push_back(std::move(req));
+      target.push_back(std::move(req));
+    }
+    return true;
+  };
+
+  if (!parseComponentReqList(manifestDecl->getPropertyValue("dependencies"),
+                             "dependencies", out.dependencies)) {
+    return false;
+  }
+  if (!parseComponentReqList(manifestDecl->getPropertyValue("toolchains"),
+                             "toolchains", out.toolchains)) {
+    return false;
+  }
+
+  // Parse provides: { platforms: [...], systems: [...], frameworks: [...],
+  //                   devices: [...], boards: [...] }
+  if (auto provNode = manifestDecl->getPropertyValue("provides")) {
+    if (provNode->getNodeType() == AST::Declaration) {
+      auto pDecl = std::static_pointer_cast<DeclarationNode>(provNode);
+      out.provides.platforms =
+          stringListOf(pDecl->getPropertyValue("platforms"));
+      out.provides.systems = stringListOf(pDecl->getPropertyValue("systems"));
+      out.provides.frameworks =
+          stringListOf(pDecl->getPropertyValue("frameworks"));
+      out.provides.devices = stringListOf(pDecl->getPropertyValue("devices"));
+      out.provides.boards = stringListOf(pDecl->getPropertyValue("boards"));
+    }
+  }
+
+  // Parse lifecycle: { production: ..., support: ..., since: ..., replacedBy: ..., note: ... }
+  if (auto lcNode = manifestDecl->getPropertyValue("lifecycle")) {
+    if (lcNode->getNodeType() == AST::Declaration) {
+      auto lcDecl = std::static_pointer_cast<DeclarationNode>(lcNode);
+      out.lifecycle.production =
+          stringValueOf(lcDecl->getPropertyValue("production"));
+      out.lifecycle.support =
+          stringValueOf(lcDecl->getPropertyValue("support"));
+      out.lifecycle.since = stringValueOf(lcDecl->getPropertyValue("since"));
+      out.lifecycle.replacedBy =
+          stringValueOf(lcDecl->getPropertyValue("replacedBy"));
+      out.lifecycle.note = stringValueOf(lcDecl->getPropertyValue("note"));
+    }
+  }
+
+  // Parse externalSdks: [ externalSdk Name { ... } ]
+  if (auto sdksNode = manifestDecl->getPropertyValue("externalSdks")) {
+    if (sdksNode->getNodeType() != AST::List) {
+      error = "Component.stride 'externalSdks' must be a list of externalSdk "
+              "entities";
+      return false;
+    }
+    for (const auto &item : sdksNode->getChildren()) {
+      if (!item || item->getNodeType() != AST::Declaration ||
+          std::static_pointer_cast<DeclarationNode>(item)->getEntityType() !=
+              "externalSdk") {
+        error = "Component.stride 'externalSdks' only accepts 'externalSdk' "
+                "entities";
+        return false;
+      }
+      auto sDecl = std::static_pointer_cast<DeclarationNode>(item);
+      ExternalSdkSpec sdk;
+      sdk.name = stringValueOf(sDecl->getPropertyValue("name"));
+      if (sdk.name.empty()) {
+        sdk.name = sDecl->getName();
+      }
+      sdk.version = stringValueOf(sDecl->getPropertyValue("sdkVersion"));
+      if (sdk.version.empty()) {
+        sdk.version = stringValueOf(sDecl->getPropertyValue("version"));
+      }
+      sdk.provider = stringValueOf(sDecl->getPropertyValue("provider"));
+      sdk.gitUrl = stringValueOf(sDecl->getPropertyValue("git"));
+      sdk.tag = stringValueOf(sDecl->getPropertyValue("tag"));
+      sdk.commit = stringValueOf(sDecl->getPropertyValue("commit"));
+      sdk.archiveUrl = stringValueOf(sDecl->getPropertyValue("url"));
+      sdk.sha256 = stringValueOf(sDecl->getPropertyValue("sha256"));
+      sdk.sparsePaths = stringListOf(sDecl->getPropertyValue("sparsePaths"));
+      sdk.outputPathToken =
+          stringValueOf(sDecl->getPropertyValue("outputPathToken"));
+      if (!sdk.name.empty()) {
+        out.externalSdks.push_back(std::move(sdk));
+      }
     }
   }
 

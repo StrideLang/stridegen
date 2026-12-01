@@ -155,6 +155,7 @@ public:
   const std::vector<ComponentManifest> &activeComponents() const {
     return m_activeComponents;
   }
+  std::vector<std::string> frameworkSearchRoots() const;
 
 private:
   std::shared_ptr<DeclarationNode>

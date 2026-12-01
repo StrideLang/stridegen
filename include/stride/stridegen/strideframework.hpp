@@ -48,7 +48,8 @@ public:
   StrideFramework(std::string strideRoot, std::string framework,
                   std::string fwVersion, std::string hardware = "",
                   std::string hardwareVersion = "",
-                  std::string rootNamespace = "");
+                  std::string rootNamespace = "",
+                  std::vector<std::string> searchRoots = {});
 
   ~StrideFramework();
 
@@ -97,8 +98,11 @@ protected:
 
 private:
   void tagFrameworkNodes(std::vector<ASTNode> &nodes) const;
+  std::string resolveFrameworkDir(const std::string &fwName,
+                                  const std::string &fwVer) const;
 
   std::string m_strideRoot;
+  std::vector<std::string> m_searchRoots;
   std::string m_framework;
   std::string m_frameworkVersion;
   std::string m_hardware;

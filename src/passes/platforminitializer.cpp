@@ -41,7 +41,7 @@ void PlatformInitializer::initializeSystemAndPolicies() {
   std::vector<std::shared_ptr<SystemNode>> systems =
       ASTQuery::getSystemNodes(m_ctx.tree);
 
-  std::vector<std::string> includePaths;
+  std::vector<std::string> includePaths = m_ctx.extraIncludePaths;
   if (m_ctx.tree) {
     std::error_code ec;
     std::filesystem::path programPath = m_ctx.tree->getFilename();
@@ -53,18 +53,21 @@ void PlatformInitializer::initializeSystemAndPolicies() {
     }
   }
 
+  ComponentDiscoveryOptions compOpts = m_ctx.componentOpts;
+  if (compOpts.strideRoot.empty()) {
+    compOpts.strideRoot = m_ctx.striderootDir;
+  }
+
   if (!systems.empty()) {
     const auto &platformNode = systems.front();
-    m_ctx.system = std::make_shared<StrideSystem>(
-        m_ctx.striderootDir, platformNode->platformName(),
-        platformNode->majorVersion(), platformNode->minorVersion(), importList,
-        m_ctx.featureConfig, includePaths);
-    m_ctx.system->setSystemConfiguration(m_ctx.systemConfig);
 
-    // Hardware files don't belong to a platform, so a rig may import any
-    // board, device or core, from the folders the resolver searches.
+    // Pre-discover hardware component folders so StrideSystem's includePaths
+    // also covers boards/devices/cores from installed hardware components.
+    ComponentRegistry preReg;
+    preReg.discover(compOpts, nullptr);
     HardwareResolver resolver(m_ctx.striderootDir);
-    resolver.addComponents(m_ctx.system->componentRegistry());
+    resolver.addComponents(preReg);
+    resolver.setAllowHardwareOverride(compOpts.allowHardwareOverride);
     for (const auto &group :
          resolver.libraryFolders(platformNode->platformName())) {
       for (const auto &folder : group) {
@@ -77,6 +80,12 @@ void PlatformInitializer::initializeSystemAndPolicies() {
       }
     }
 
+    m_ctx.system = std::make_shared<StrideSystem>(
+        m_ctx.striderootDir, platformNode->platformName(),
+        platformNode->majorVersion(), platformNode->minorVersion(), importList,
+        m_ctx.featureConfig, includePaths, compOpts);
+    m_ctx.system->setSystemConfiguration(m_ctx.systemConfig);
+
     std::string targetDev;
     if (!platformNode->hwPlatforms().empty()) {
       targetDev = platformNode->hwPlatforms().front();
@@ -86,7 +95,7 @@ void PlatformInitializer::initializeSystemAndPolicies() {
   } else {
     m_ctx.system = std::make_shared<StrideSystem>(
         m_ctx.striderootDir, "", -1, -1, importList, m_ctx.featureConfig,
-        includePaths);
+        includePaths, compOpts);
     m_ctx.policyManager.loadPlatform(m_ctx.striderootDir, "JIT", "");
   }
 }
@@ -167,6 +176,8 @@ PlatformInitializer::ensureHardwareResolved() {
   if (m_ctx.system) {
     hardwareResolver.addComponents(m_ctx.system->componentRegistry());
   }
+  hardwareResolver.setAllowHardwareOverride(
+      m_ctx.componentOpts.allowHardwareOverride);
   if (m_ctx.tree) {
     std::error_code ec;
     std::filesystem::path programPath = m_ctx.tree->getFilename();

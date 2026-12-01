@@ -47,7 +47,9 @@ class CodeResolver {
 public:
   CodeResolver(ASTNode tree, std::string striderootDir,
                SystemConfiguration systemConfig = SystemConfiguration(),
-               FeatureConfig featureConfig = FeatureConfig());
+               FeatureConfig featureConfig = FeatureConfig(),
+               ComponentDiscoveryOptions componentOpts = ComponentDiscoveryOptions{},
+               std::vector<std::string> extraIncludePaths = {});
   CodeResolver(ASTNode tree, std::string striderootDir,
                FeatureConfig featureConfig)
       : CodeResolver(tree, striderootDir, SystemConfiguration(), featureConfig) {}

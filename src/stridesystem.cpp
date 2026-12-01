@@ -102,6 +102,20 @@ void mergeSystemNodes(std::map<std::string, std::vector<ASTNode>> &dest,
 
 } // namespace
 
+std::vector<std::string> StrideSystem::frameworkSearchRoots() const {
+  std::vector<std::string> roots;
+  if (!m_strideRoot.empty()) {
+    roots.push_back(m_strideRoot);
+  }
+  for (const auto &comp : m_componentRegistry.frameworkComponents()) {
+    if (!comp.rootDir.empty() &&
+        std::find(roots.begin(), roots.end(), comp.rootDir) == roots.end()) {
+      roots.push_back(comp.rootDir);
+    }
+  }
+  return roots;
+}
+
 StrideSystem::StrideSystem(std::string strideRoot, std::string systemName,
                            int majorVersion, int minorVersion,
                            std::vector<std::shared_ptr<ImportNode>> importList,
@@ -122,6 +136,8 @@ StrideSystem::StrideSystem(std::string strideRoot, std::string systemName,
     m_warnings.push_back(err);
   }
 
+  const auto searchRoots = frameworkSearchRoots();
+
   if (m_systemName.empty()) {
     LOG_WARNING() << "No System specified." << std::endl;
   } else {
@@ -130,21 +146,44 @@ StrideSystem::StrideSystem(std::string strideRoot, std::string systemName,
       versionString =
           std::to_string(m_majorVersion) + "." + std::to_string(m_minorVersion);
     } else {
-      versionString = findLatestVersionDir(
-          std::filesystem::path(m_strideRoot) / "systems" / m_systemName);
+      for (const auto &root : searchRoots) {
+        versionString = findLatestVersionDir(std::filesystem::path(root) /
+                                             "systems" / m_systemName);
+        if (!versionString.empty()) {
+          break;
+        }
+      }
       if (versionString.empty()) {
-        versionString = findLatestVersionDir(
-            std::filesystem::path(m_strideRoot) / "frameworks" / m_systemName);
+        for (const auto &root : searchRoots) {
+          versionString = findLatestVersionDir(std::filesystem::path(root) /
+                                               "frameworks" / m_systemName);
+          if (!versionString.empty()) {
+            break;
+          }
+        }
       }
       if (versionString.empty()) {
         versionString = "1.0";
       }
     }
 
-    m_systemPath = (std::filesystem::path(m_strideRoot) / "systems" /
-                    m_systemName / versionString)
-                       .generic_string();
-    std::string systemFile = m_systemPath + "/System.stride";
+    std::string systemFile;
+    for (const auto &root : searchRoots) {
+      std::filesystem::path candidateDir =
+          std::filesystem::path(root) / "systems" / m_systemName / versionString;
+      std::filesystem::path candidateFile = candidateDir / "System.stride";
+      if (std::filesystem::exists(candidateFile)) {
+        m_systemPath = candidateDir.generic_string();
+        systemFile = candidateFile.generic_string();
+        break;
+      }
+    }
+    if (systemFile.empty()) {
+      m_systemPath = (std::filesystem::path(m_strideRoot) / "systems" /
+                      m_systemName / versionString)
+                         .generic_string();
+      systemFile = m_systemPath + "/System.stride";
+    }
 
     if (std::filesystem::exists(systemFile)) {
       ASTNode systemTree = AST::parseFile(systemFile.c_str(), nullptr);
@@ -190,13 +229,20 @@ StrideSystem::StrideSystem(std::string strideRoot, std::string systemName,
                     << std::endl;
       }
     } else {
-      std::filesystem::path fwPath = std::filesystem::path(m_strideRoot) /
-                                     "frameworks" / m_systemName /
-                                     versionString;
-      if (std::filesystem::exists(fwPath)) {
-        m_frameworks.push_back(std::make_shared<StrideFramework>(
-            m_strideRoot, m_systemName, versionString, "", "", m_systemName));
-      } else {
+      bool foundFramework = false;
+      for (const auto &root : searchRoots) {
+        std::filesystem::path fwPath = std::filesystem::path(root) /
+                                       "frameworks" / m_systemName /
+                                       versionString;
+        if (std::filesystem::exists(fwPath)) {
+          m_frameworks.push_back(std::make_shared<StrideFramework>(
+              m_strideRoot, m_systemName, versionString, "", "", m_systemName,
+              searchRoots));
+          foundFramework = true;
+          break;
+        }
+      }
+      if (!foundFramework) {
         bool foundInComponent = false;
         for (const auto &hwComp : m_componentRegistry.hardwareComponents()) {
           std::filesystem::path compPlatform =
@@ -246,17 +292,23 @@ StrideSystem::listAvailableSystems(const std::string &strideroot) {
   ComponentDiscoveryOptions opts;
   opts.strideRoot = strideroot;
   reg.discover(opts, nullptr);
-  for (const auto &hwComp : reg.hardwareComponents()) {
-    std::filesystem::path platDir(hwComp.platformsDir());
-    if (!std::filesystem::exists(platDir, ec) ||
-        !std::filesystem::is_directory(platDir, ec)) {
-      continue;
-    }
-    for (const auto &dirEntry :
-         std::filesystem::directory_iterator(platDir, ec)) {
-      if (!ec && dirEntry.is_directory(ec) &&
-          std::filesystem::exists(dirEntry.path() / "Platform.stride", ec)) {
-        outEntries.push_back(dirEntry.path().generic_string());
+  for (const auto &comp : reg.frameworkComponents()) {
+    for (const std::filesystem::path &scanDir :
+         {std::filesystem::path(comp.systemsDir()),
+          std::filesystem::path(comp.platformsDir())}) {
+      if (!std::filesystem::exists(scanDir, ec) ||
+          !std::filesystem::is_directory(scanDir, ec)) {
+        continue;
+      }
+      for (const auto &dirEntry :
+           std::filesystem::directory_iterator(scanDir, ec)) {
+        if (!ec && dirEntry.is_directory(ec)) {
+          std::string gs = dirEntry.path().generic_string();
+          if (std::find(outEntries.begin(), outEntries.end(), gs) ==
+              outEntries.end()) {
+            outEntries.push_back(std::move(gs));
+          }
+        }
       }
     }
   }
@@ -368,13 +420,31 @@ void StrideSystem::initializeFromSystemTree(const ASTNode &systemTree) {
     }
   }
 
-  for (const auto &usedPlatformName : usedPlatformNames) {
+  const auto searchRoots = frameworkSearchRoots();
+  if (usedPlatformNames.empty() && !platformDefinitions.empty()) {
     for (auto &definition : platformDefinitions) {
-      if (definition["framework"] == usedPlatformName.first) {
+      if (!definition["framework"].empty()) {
+        std::string fwVer = definition["frameworkVersion"].empty()
+                                ? "1.0"
+                                : definition["frameworkVersion"];
         m_frameworks.push_back(std::make_shared<StrideFramework>(
-            m_strideRoot, definition["framework"],
-            definition["frameworkVersion"], definition["hardware"],
-            definition["hardwareVersion"], definition["rootNamespace"]));
+            m_strideRoot, definition["framework"], fwVer,
+            definition["hardware"], definition["hardwareVersion"],
+            definition["rootNamespace"], searchRoots));
+      }
+    }
+  } else {
+    for (const auto &usedPlatformName : usedPlatformNames) {
+      for (auto &definition : platformDefinitions) {
+        if (definition["framework"] == usedPlatformName.first) {
+          std::string fwVer = definition["frameworkVersion"].empty()
+                                  ? "1.0"
+                                  : definition["frameworkVersion"];
+          m_frameworks.push_back(std::make_shared<StrideFramework>(
+              m_strideRoot, definition["framework"], fwVer,
+              definition["hardware"], definition["hardwareVersion"],
+              definition["rootNamespace"], searchRoots));
+        }
       }
     }
   }

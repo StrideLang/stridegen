@@ -46,6 +46,9 @@ struct ClockNode {
   std::optional<int64_t> hz;
   bool exact = true;
   std::string why;
+  // It has no clock only because a crystalInput feeding it has no frequency:
+  // the hardware is a device, and its board gives the crystal.
+  bool needsBoard = false;
   // A PLL's phase-detector input, after refDivider (rounded).
   std::optional<int64_t> referenceHz;
   // What its settings chose: a mux's input, and the factors it used
@@ -65,6 +68,8 @@ struct ClockTreeResult {
   std::vector<ClockNode> nodes; // in clockTree order
   std::string coreClock;        // the coreClock node, "" when not given
   std::optional<int64_t> coreHz;
+  // The core has no clock only because no board gives the crystal.
+  bool needsBoard = false;
 
   const ClockNode *node(const std::string &name) const;
   std::optional<int64_t> hz(const std::string &name) const;
@@ -82,6 +87,17 @@ bool hasClockTree(const ResolvedHardware &hw);
 // has no clock or is not a whole number of Hz.
 ClockTreeResult evaluateClockTree(const ResolvedHardware &hw);
 
+// The core clock every backend and pass uses (F_CPU, PlatformClockFrequency,
+// SysTick): the clock tree's coreClock when the hardware has a tree, else its
+// `clock`. A layer that also states `clock` must agree with the tree.
+struct CoreClock {
+  std::optional<int64_t> hz;
+  std::string node;  // the coreClock node, "" when `clock` gave it
+  std::string error; // why there is none, or why `clock` is wrong
+  bool needsBoard = false; // a device whose board gives its crystal
+};
+CoreClock coreClock(const ResolvedHardware &hw);
+
 // One operation of starting the clocks.
 struct ClockOperation {
   enum class Kind { Modify, Wait };
@@ -92,16 +108,32 @@ struct ClockOperation {
   std::string reason; // "MainPll: on"
 };
 
+// A compile definition for the library that starts the clocks (pico-sdk's
+// SYS_CLK_HZ), from an sdkDefine step.
+struct ClockDefinition {
+  std::string name;
+  int64_t value = 0;
+  std::string reason; // "PllSys's frequency"
+};
+
 struct ClockStartPlan {
   bool ok = false;
   std::string error;
   std::vector<ClockOperation> operations;
+  std::vector<ClockDefinition> definitions;
 };
 
-// The register operations that start the clocks, from the hardware's
-// clockSequence and the evaluated tree (which must be ok). A step for a node
-// that is not used, meaning no path leads to it from coreClock or from a
-// node that setDividers or selectInput names, does nothing.
+// The register operations that start the clocks, and the definitions for a
+// library that starts them, from the hardware's clockSequence and the
+// evaluated tree (which must be ok). A step for a node that is not used,
+// meaning no path leads to it from coreClock or from a node that setDividers
+// or selectInput names, does nothing.
+//
+// It first checks the sequence as a whole. Every used node that needs
+// starting is started (startClock, configurePll) and every used setting
+// with a register is written. Nothing switches to a clock before the steps
+// that start it. Wait states and other preparation for a clock
+// (setWaitStates, whenFaster) come before any step that changes that clock.
 ClockStartPlan planClockStart(const ResolvedHardware &hw,
                               const ClockTreeResult &tree);
 

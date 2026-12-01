@@ -85,12 +85,18 @@ void mergeChildOverInherited(std::vector<ASTNode> &baseNodes,
 StrideFramework::StrideFramework(std::string strideRoot, std::string framework,
                                  std::string fwVersion, std::string hardware,
                                  std::string hardwareVersion,
-                                 std::string rootNamespace)
-    : m_strideRoot(std::move(strideRoot)), m_framework(std::move(framework)),
+                                 std::string rootNamespace,
+                                 std::vector<std::string> searchRoots)
+    : m_strideRoot(std::move(strideRoot)),
+      m_searchRoots(std::move(searchRoots)), m_framework(std::move(framework)),
       m_frameworkVersion(std::move(fwVersion)),
       m_hardware(std::move(hardware)),
       m_hardwareVersion(std::move(hardwareVersion)),
       m_rootNamespace(std::move(rootNamespace)) {
+  if (std::find(m_searchRoots.begin(), m_searchRoots.end(), m_strideRoot) ==
+      m_searchRoots.end()) {
+    m_searchRoots.push_back(m_strideRoot);
+  }
   std::set<std::string> visitedPaths;
   m_inheritedPaths =
       getInheritedFrameworkPaths(buildPlatformLibPath(), visitedPaths);
@@ -121,8 +127,24 @@ bool StrideFramework::getRequired() const { return m_required; }
 
 StrideFramework::PlatformAPI StrideFramework::getAPI() const { return m_api; }
 
+std::string StrideFramework::resolveFrameworkDir(const std::string &fwName,
+                                                 const std::string &fwVer) const {
+  std::error_code ec;
+  for (const auto &root : m_searchRoots) {
+    if (root.empty()) {
+      continue;
+    }
+    std::string candidate = root + "/frameworks/" + fwName + "/" + fwVer;
+    if (std::filesystem::exists(candidate, ec) &&
+        std::filesystem::is_directory(candidate, ec)) {
+      return candidate;
+    }
+  }
+  return m_strideRoot + "/frameworks/" + fwName + "/" + fwVer;
+}
+
 std::string StrideFramework::buildPlatformPath() const {
-  return m_strideRoot + "/frameworks/" + m_framework + "/" + m_frameworkVersion;
+  return resolveFrameworkDir(m_framework, m_frameworkVersion);
 }
 
 std::string StrideFramework::buildPlatformLibPath() const {
@@ -142,8 +164,8 @@ void StrideFramework::installFramework() {
   frameworkRoots.push_back(buildPlatformLibPath());
 
   for (const auto &inh : m_inheritedList) {
-    frameworkRoots.push_back(m_strideRoot + "/frameworks/" + inh.first + "/" +
-                             inh.second + "/platformlib");
+    frameworkRoots.push_back(resolveFrameworkDir(inh.first, inh.second) +
+                             "/platformlib");
   }
 
   for (const auto &frameworkRoot : frameworkRoots) {
@@ -379,8 +401,8 @@ StrideFramework::getInheritedFrameworkPaths(const std::string &frameworkLibPath,
     std::string importVersion =
         ASTQuery::stringProperty(decl, "inheritsVersion");
     if (!importName.empty() && !importVersion.empty()) {
-      std::string fwRoot = m_strideRoot + "/frameworks/" + importName + "/" +
-                           importVersion + "/platformlib";
+      std::string fwRoot =
+          resolveFrameworkDir(importName, importVersion) + "/platformlib";
       inhPaths = getInheritedFrameworkPaths(fwRoot, visited);
       inhPaths.push_back(fwRoot);
     }

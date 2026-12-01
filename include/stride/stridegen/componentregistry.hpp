@@ -41,9 +41,13 @@ struct ComponentDiscoveryOptions {
   std::string strideRoot;
   std::string envDir;
   std::vector<std::string> libPaths;
+  std::vector<std::string> explicitComponents;
   bool includeGlobalUser = true;
   bool includeStrideRootComponents = true;
   bool noExternalLibs = false;
+  bool allowHardwareOverride = false;
+  bool verifySig = false;
+  std::string keyringPath;
 };
 
 class ComponentRegistry {
@@ -75,10 +79,17 @@ public:
   /// Return the latest version of each Hardware/Hybrid component.
   std::vector<ComponentManifest> hardwareComponents() const;
 
+  /// Return the latest version of each Framework/Hybrid/Hardware component.
+  std::vector<ComponentManifest> frameworkComponents() const;
+
   /// Return the active virtual environment config if one was detected.
   const std::optional<EnvironmentConfig> &activeEnvironment() const {
     return m_activeEnv;
   }
+
+  /// Resolve the default user-global Stride root (~/.stride or
+  /// %LOCALAPPDATA%/Stride on Windows, overridable via STRIDE_HOME).
+  static std::string defaultUserStrideDir();
 
   /// Resolve the default user-global components directory (~/.stride/components
   /// or %LOCALAPPDATA%/Stride/components on Windows).

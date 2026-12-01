@@ -31,6 +31,8 @@ enum class ComponentKind {
   Code,
   Hardware,
   Hybrid,
+  Framework,
+  Toolchain,
 };
 
 const char *componentKindName(ComponentKind kind);
@@ -49,6 +51,35 @@ struct FrameworkRequirement {
 struct ComponentRequirement {
   std::string name;
   VersionRequirement version;
+};
+
+struct ProvidesSpec {
+  std::vector<std::string> platforms;
+  std::vector<std::string> systems;
+  std::vector<std::string> frameworks;
+  std::vector<std::string> devices;
+  std::vector<std::string> boards;
+};
+
+struct ExternalSdkSpec {
+  std::string name;
+  std::string version;
+  std::string provider;
+  std::string gitUrl;
+  std::string tag;
+  std::string commit;
+  std::string archiveUrl;
+  std::string sha256;
+  std::vector<std::string> sparsePaths;
+  std::string outputPathToken;
+};
+
+struct LifecycleInfo {
+  std::string production;
+  std::string support;
+  std::string since;
+  std::string replacedBy;
+  std::string note;
 };
 
 struct NativeTargetSpec {
@@ -72,8 +103,12 @@ struct ComponentManifest {
   std::vector<std::string> exports;
   bool strictExports = true;
 
+  ProvidesSpec provides;
   std::vector<ComponentRequirement> dependencies;
   std::vector<FrameworkRequirement> frameworks;
+  std::vector<ComponentRequirement> toolchains;
+  std::vector<ExternalSdkSpec> externalSdks;
+  LifecycleInfo lifecycle;
   std::vector<std::string> systemDependencies;
   std::vector<std::string> requiredTools;
   std::vector<std::string> features;
@@ -94,9 +129,15 @@ struct ComponentManifest {
     return kind == ComponentKind::Hardware || kind == ComponentKind::Hybrid;
   }
 
+  bool providesFramework() const {
+    return kind == ComponentKind::Framework || kind == ComponentKind::Hybrid ||
+           kind == ComponentKind::Hardware;
+  }
+
   std::string srcDir() const;
   std::string hardwareDir() const;
   std::string platformsDir() const;
+  std::string systemsDir() const;
   std::string frameworksDir() const;
   std::string nativeDir() const;
 };

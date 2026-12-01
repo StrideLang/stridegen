@@ -25,6 +25,7 @@
 #include "stride/utils/astquery.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <numeric>
 #include <set>
@@ -228,13 +229,77 @@ std::vector<std::string> factorKeys(const std::string &kind) {
   return {};
 }
 
+// "3.3 V" for 3300 mV.
+std::string volts(int64_t millivolts) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%g V", double(millivolts) / 1000.0);
+  return text;
+}
+
+// The supply rails in mV, from `supplies: { vdd: 3300 }`: the device gives
+// its nominal supply, the board what it really feeds the chip.
+std::map<std::string, int64_t> suppliesOf(const ResolvedHardware &hw) {
+  std::map<std::string, int64_t> supplies;
+  for (const auto &rail : hw.recordKeys("supplies")) {
+    if (auto mv = hw.recordInt("supplies", rail)) {
+      supplies[rail] = *mv;
+    }
+  }
+  return supplies;
+}
+
+// The entry of a list of supply-qualified records (clockRating,
+// waitStateTable) that applies at the board's supply: the one whose rail
+// (supply:, default "vdd") lies in [from, to]. `error` is set when entries
+// exist but the rail is missing or no entry covers it.
+std::shared_ptr<DeclarationNode>
+forSupply(const std::vector<ASTNode> &entries,
+          const std::map<std::string, int64_t> &supplies,
+          const std::string &what, std::string &note, std::string &error) {
+  std::string rail;
+  std::optional<int64_t> low, high;
+  for (const auto &item : entries) {
+    auto entry = asDeclaration(item);
+    if (!entry) {
+      continue;
+    }
+    rail = ASTQuery::valueText(entry->getPropertyValue("supply"));
+    if (rail.empty()) {
+      rail = "vdd";
+    }
+    auto it = supplies.find(rail);
+    if (it == supplies.end()) {
+      error = what + " depends on the " + rail +
+              " supply, but the hardware gives none: supplies: { " + rail +
+              ": <mV> }";
+      return nullptr;
+    }
+    auto from = intOf(entry->getPropertyValue("from"));
+    auto to = intOf(entry->getPropertyValue("to"));
+    low = std::min(low.value_or(from.value_or(0)), from.value_or(0));
+    high = std::max(high.value_or(to.value_or(0)), to.value_or(INT64_MAX));
+    if ((!from || it->second >= *from) && (!to || it->second <= *to)) {
+      note = " at " + rail + " " + volts(it->second);
+      return entry;
+    }
+  }
+  if (!rail.empty()) {
+    error = what + " has nothing for " + rail + " " + volts(supplies.at(rail)) +
+            " (it covers " + volts(*low) +
+            (*high == INT64_MAX ? std::string(" and up") : " to " + volts(*high)) +
+            ")";
+  }
+  return nullptr;
+}
+
 class Evaluator {
 public:
   Evaluator(const ResolvedHardware &hw, ClockTreeResult &result)
-      : m_hw(hw), m_result(result) {}
+      : m_hw(hw), m_result(result), m_supplies(suppliesOf(hw)) {}
 
   bool run() {
-    if (!collect() || !checkFields() || !checkConsumers()) {
+    if (!checkSupplies() || !collect() || !checkFields() ||
+        !checkConsumers()) {
       return false;
     }
     for (size_t i = 0; i < m_result.nodes.size(); ++i) {
@@ -425,6 +490,29 @@ private:
     return true;
   }
 
+  // The board's supplies are within what the chip runs from:
+  // supplyLimits: { vdd: { min: 1800 max: 5500 } }.
+  bool checkSupplies() {
+    for (const auto &rail : m_hw.recordKeys("supplyLimits")) {
+      auto limit = m_hw.recordValue("supplyLimits", rail);
+      auto min = intOf(valueOf(limit, "min"));
+      auto max = intOf(valueOf(limit, "max"));
+      auto it = m_supplies.find(rail);
+      if (it == m_supplies.end()) {
+        return fail("supplyLimits names " + rail +
+                    ", but the hardware gives no supplies: { " + rail +
+                    ": <mV> }");
+      }
+      if ((min && it->second < *min) || (max && it->second > *max)) {
+        return fail(rail + " is " + volts(it->second) + ", outside the " +
+                    (min ? volts(*min) : std::string("0 V")) + " to " +
+                    (max ? volts(*max) : std::string("any")) +
+                    " the chip runs from (supplyLimits)");
+      }
+    }
+    return true;
+  }
+
   // Every peripheral that names its clock names a node of the tree.
   bool checkConsumers() {
     if (m_result.nodes.empty()) {
@@ -481,16 +569,34 @@ private:
 
   // A frequency against the min and max of a record: { min: max: } or the
   // node itself.
-  bool range(const ASTNode &record, const Rate &rate, const std::string &what) {
+  bool range(const ASTNode &record, const Rate &rate, const std::string &what,
+             const std::string &note = "") {
     auto min = intOf(valueOf(record, "min"));
     auto max = intOf(valueOf(record, "max"));
     if (max && rate.above(*max)) {
-      return fail(what + " is " + hz(rate) + ", above its max of " + hz(*max));
+      return fail(what + " is " + hz(rate) + ", above its max of " + hz(*max) +
+                  note);
     }
     if (min && rate.below(*min)) {
-      return fail(what + " is " + hz(rate) + ", below its min of " + hz(*min));
+      return fail(what + " is " + hz(rate) + ", below its min of " + hz(*min) +
+                  note);
     }
     return true;
+  }
+
+  // The node's ratings that depend on the supply (clockRating { supply: from:
+  // to: min: max: }): the one for the board's voltage applies as well.
+  bool rated(const ClockNode &node, const Rate &rate) {
+    const auto ratings = listItems(node.declaration->getPropertyValue("ratings"));
+    if (ratings.empty()) {
+      return true;
+    }
+    std::string note, error;
+    auto rating = forSupply(ratings, m_supplies, node.name, note, error);
+    if (!rating) {
+      return fail(error);
+    }
+    return range(rating, rate, node.name, note);
   }
 
   // The node's frequency from its input's, or the reason it has none.
@@ -507,7 +613,7 @@ private:
       return false;
     }
     if (const auto &rate = m_rates[index]) {
-      if (!range(node.declaration, *rate, node.name)) {
+      if (!range(node.declaration, *rate, node.name) || !rated(node, *rate)) {
         return false;
       }
       node.hz = rate->rounded();
@@ -528,6 +634,7 @@ private:
     }
     if (!m_rates[i]) {
       node.why = m_result.nodes[i].why;
+      node.needsBoard = m_result.nodes[i].needsBoard;
     }
     return m_rates[i];
   }
@@ -556,6 +663,7 @@ private:
         node.why = node.name + " has no frequency: the board gives it with "
                                "clockTree: [crystalInput " +
                    node.name + " { frequency: <Hz> }]";
+        node.needsBoard = true;
       }
     } else if (node.kind == "mux") {
       const std::string picked = ASTQuery::valueText(setting(node, "select"));
@@ -624,6 +732,7 @@ private:
     const ClockNode &node = m_result.nodes[it->second];
     const auto &rate = m_rates[it->second];
     if (!rate) {
+      m_result.needsBoard = node.needsBoard;
       return fail("the core clock " + node.name + " has no clock: " +
                   node.why);
     }
@@ -642,6 +751,7 @@ private:
   std::vector<State> m_state;
   std::vector<std::optional<Rate>> m_rates;
   std::map<std::string, std::shared_ptr<DeclarationNode>> m_settings;
+  std::map<std::string, int64_t> m_supplies;
 };
 
 // Turns a clockSequence into register operations.
@@ -658,6 +768,9 @@ public:
     const auto steps = listItems(m_hw.property("clockSequence"));
     markUsed(m_tree.coreClock);
     findRoots(steps);
+    if (!checkOrder(steps)) {
+      return false;
+    }
     for (const auto &step : steps) {
       if (!run(step)) {
         return false;
@@ -748,6 +861,164 @@ private:
         findRoots(listItems(decl->getPropertyValue("steps")));
       }
     }
+  }
+
+  // The nodes a clock comes through, itself included, following each mux's
+  // choice.
+  void path(const std::string &name, std::set<std::string> &out) const {
+    const ClockNode *n = m_tree.node(name);
+    if (!n || !out.insert(name).second) {
+      return;
+    }
+    if (n->kind == "mux") {
+      if (!n->selected.empty()) {
+        path(n->selected, out);
+      }
+    } else {
+      for (const auto &input : n->inputs) {
+        path(input, out);
+      }
+    }
+  }
+
+  // The steps in order, those inside a whenFaster in its place.
+  static void flatten(const std::vector<ASTNode> &steps,
+                      std::vector<std::shared_ptr<DeclarationNode>> &out) {
+    for (const auto &item : steps) {
+      if (auto decl = asDeclaration(item)) {
+        out.push_back(decl);
+        if (decl->getEntityType() == "whenFaster") {
+          flatten(listItems(decl->getPropertyValue("steps")), out);
+        }
+      }
+    }
+  }
+
+  static std::string describe(const std::shared_ptr<DeclarationNode> &step) {
+    for (const char *key : {"node", "clock", "name"}) {
+      const std::string name =
+          ASTQuery::valueText(step->getPropertyValue(key));
+      if (!name.empty()) {
+        return step->getEntityType() + " " + name;
+      }
+    }
+    return step->getEntityType();
+  }
+
+  // The sequence as a whole, before any operation is planned. Every used
+  // node that must be started or written is; nothing switches to a clock
+  // before the steps that start it; and what prepares for a clock (wait
+  // states, over-drive) comes before any step that changes it. This is what
+  // makes a clockSequence safe to run, whatever the chip.
+  bool checkOrder(const std::vector<ASTNode> &steps) {
+    std::vector<std::shared_ptr<DeclarationNode>> flat;
+    flatten(steps, flat);
+    std::map<std::string, size_t> started, written;
+    std::vector<std::pair<size_t, std::string>> changes;
+    for (size_t i = 0; i < flat.size(); ++i) {
+      const auto &step = flat[i];
+      const std::string &type = step->getEntityType();
+      const std::string target =
+          ASTQuery::valueText(step->getPropertyValue("node"));
+      if (type == "startClock") {
+        started.emplace(target, i);
+      } else if (type == "configurePll") {
+        started.emplace(target, i);
+        written.emplace(target, i);
+        for (const auto &name : nameList(step->getPropertyValue("with"))) {
+          written.emplace(name, i);
+          started.emplace(name, i); // an output's enableBit
+        }
+      } else if (type == "setDividers") {
+        for (const auto &name : nameList(step->getPropertyValue("nodes"))) {
+          written.emplace(name, i);
+          changes.push_back({i, name});
+        }
+      } else if (type == "selectInput") {
+        written.emplace(target, i);
+        changes.push_back({i, target});
+      } else if (type == "sdkDefine") {
+        // A library starts this node and sets it.
+        started.emplace(target, i);
+        written.emplace(target, i);
+      }
+    }
+
+    for (const auto &n : m_tree.nodes) {
+      if (!m_used.count(n.name)) {
+        continue;
+      }
+      const auto &decl = n.declaration;
+      if (bitOf(decl->getPropertyValue("enableBit")) &&
+          !started.count(n.name)) {
+        return fail(n.name + " is used but no step starts it: add " +
+                    (n.kind == "pll" ? "configurePll { node: " + n.name + " }"
+                     : n.kind == "divider"
+                         ? "it to the with of the configurePll of its PLL"
+                         : "startClock { node: " + n.name + " }") +
+                    " to clockSequence");
+      }
+      bool hasField = false;
+      for (const auto &key : factorKeys(n.kind)) {
+        hasField = hasField || fieldOf(decl->getPropertyValue(key));
+      }
+      if (n.kind == "mux") {
+        hasField = bool(fieldOf(decl->getPropertyValue("selectField")));
+      }
+      if (hasField && !written.count(n.name)) {
+        return fail(n.name + " is used but no step writes its setting: add " +
+                    (n.kind == "mux"
+                         ? "selectInput { node: " + n.name + " }"
+                     : n.kind == "pll"
+                         ? "configurePll { node: " + n.name + " }"
+                         : "it to setDividers") +
+                    " to clockSequence");
+      }
+    }
+
+    for (size_t i = 0; i < flat.size(); ++i) {
+      const auto &step = flat[i];
+      const std::string &type = step->getEntityType();
+      const ClockNode *n =
+          m_tree.node(ASTQuery::valueText(step->getPropertyValue("node")));
+      if (n && used(*n) && (type == "selectInput" || type == "configurePll")) {
+        std::set<std::string> feeds;
+        if (type == "selectInput") {
+          path(n->selected, feeds);
+        } else {
+          for (const auto &input : n->inputs) {
+            path(input, feeds);
+          }
+        }
+        for (const auto &x : feeds) {
+          auto s = started.find(x);
+          auto w = written.find(x);
+          const bool late = (s != started.end() && s->second > i) ||
+                            (w != written.end() && w->second > i) ||
+                            (type == "selectInput" && s != started.end() &&
+                             s->second == i);
+          if (late) {
+            const size_t at = std::max(s != started.end() ? s->second : 0,
+                                       w != written.end() ? w->second : 0);
+            return fail(describe(step) + " runs from " + x +
+                        " before " + describe(flat[at]) +
+                        " sets it up; move it after");
+          }
+        }
+      }
+      if (type == "setWaitStates" || type == "whenFaster") {
+        std::set<std::string> feeds;
+        path(ASTQuery::valueText(step->getPropertyValue("clock")), feeds);
+        for (const auto &[at, name] : changes) {
+          if (at < i && feeds.count(name)) {
+            return fail(describe(step) + " comes after " + describe(flat[at]) +
+                        ", which changes " + name +
+                        "; prepare for a clock before it goes up");
+          }
+        }
+      }
+    }
+    return true;
   }
 
   const ClockNode *node(const std::shared_ptr<DeclarationNode> &step,
@@ -946,7 +1217,20 @@ private:
       if (!n->hz) {
         return fail("setWaitStates: " + n->name + " has no clock: " + n->why);
       }
-      const auto upTo = intList(step->getPropertyValue("upTo"));
+      // The table for the board's supply when the step has tables, else
+      // its own upTo.
+      std::vector<int64_t> upTo = intList(step->getPropertyValue("upTo"));
+      std::string note;
+      const auto tables = listItems(step->getPropertyValue("tables"));
+      if (!tables.empty()) {
+        std::string error;
+        auto table = forSupply(tables, suppliesOf(m_hw),
+                               "setWaitStates for " + n->name, note, error);
+        if (!table) {
+          return fail(error);
+        }
+        upTo = intList(table->getPropertyValue("upTo"));
+      }
       auto it = std::find_if(upTo.begin(), upTo.end(),
                              [&](int64_t limit) { return *n->hz <= limit; });
       if (it == upTo.end()) {
@@ -954,7 +1238,7 @@ private:
                     ", faster than setWaitStates allows (up to " +
                     (upTo.empty() ? std::string("nothing")
                                   : hz(upTo.back())) +
-                    ")");
+                    note + ")");
       }
       const int64_t states = int64_t(it - upTo.begin());
       auto f = fieldOf(step->getPropertyValue("field"));
@@ -967,7 +1251,7 @@ private:
       const uint64_t code = uint64_t(states) << f->shift;
       modify(f->address, f->mask() | also, code | also,
              "flash: " + std::to_string(states) + " wait states for " +
-                 hz(*n->hz));
+                 hz(*n->hz) + note);
       wait(f->address, f->mask(), code, "flash: wait until they apply");
       return true;
     }
@@ -1000,6 +1284,42 @@ private:
       }
       return true;
     }
+    if (type == "sdkDefine") {
+      const std::string name =
+          ASTQuery::valueText(step->getPropertyValue("name"));
+      const ClockNode *n = node(step, "node",
+                                {"oscillator", "crystalInput", "pll",
+                                 "divider", "mux"});
+      if (!n) {
+        return false;
+      }
+      if (name.empty()) {
+        return fail("sdkDefine for " + n->name + " needs a name");
+      }
+      if (!n->hz) {
+        return fail("sdkDefine " + name + ": " + n->name +
+                    " has no clock: " + n->why);
+      }
+      const std::string factor =
+          ASTQuery::valueText(step->getPropertyValue("factor"));
+      if (factor.empty()) {
+        if (!n->exact) {
+          return fail("sdkDefine " + name + ": " + n->name + " is not a "
+                      "whole number of Hz");
+        }
+        m_plan.definitions.push_back(
+            {name, *n->hz, n->name + "'s frequency"});
+      } else {
+        auto it = n->factors.find(factor);
+        if (it == n->factors.end()) {
+          return fail("sdkDefine " + name + ": " + n->name + " has no " +
+                      factor + " setting");
+        }
+        m_plan.definitions.push_back(
+            {name, it->second, n->name + "'s " + factor});
+      }
+      return true;
+    }
     if (type == "whenFaster") {
       const ClockNode *n = node(step, "clock",
                                 {"oscillator", "crystalInput", "pll",
@@ -1020,7 +1340,7 @@ private:
     return fail("clockSequence has a step '" + type +
                 "' it doesn't know (startClock, configurePll, setDividers, "
                 "selectInput, setWaitStates, enableClockGate, writeRegister, "
-                "waitRegister, whenFaster)");
+                "waitRegister, whenFaster, sdkDefine)");
   }
 
   const ResolvedHardware &m_hw;
@@ -1054,6 +1374,44 @@ ClockTreeResult evaluateClockTree(const ResolvedHardware &hw) {
   Evaluator evaluator(hw, result);
   result.ok = evaluator.run();
   return result;
+}
+
+CoreClock coreClock(const ResolvedHardware &hw) {
+  CoreClock core;
+  auto declared = hw.intProperty("clock");
+  if (declared && *declared <= 0) {
+    declared.reset();
+  }
+  if (!hasClockTree(hw)) {
+    if (declared) {
+      core.hz = declared;
+    } else {
+      core.error = hw.name() + " has no core clock: give it in Hz (clock:) "
+                               "or describe a clockTree with a coreClock";
+    }
+    return core;
+  }
+  const auto tree = evaluateClockTree(hw);
+  if (!tree.ok) {
+    core.error = tree.error;
+    core.needsBoard = tree.needsBoard;
+    return core;
+  }
+  if (!tree.coreHz) {
+    core.error = hw.name() + " has a clockTree but no coreClock: name the "
+                             "node the core runs from (coreClock: Hclk)";
+    return core;
+  }
+  core.node = tree.coreClock;
+  if (declared && *declared != *tree.coreHz) {
+    core.error = hw.name() + ": clock is " + hz(*declared) +
+                 " but its clockTree makes " + tree.coreClock + " " +
+                 hz(*tree.coreHz) + "; set clock: " +
+                 std::to_string(*tree.coreHz) + ", or leave clock out";
+    return core;
+  }
+  core.hz = tree.coreHz;
+  return core;
 }
 
 ClockStartPlan planClockStart(const ResolvedHardware &hw,
