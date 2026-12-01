@@ -985,3 +985,156 @@ state Machine {
   EXPECT_EQ(errors[0].errorTokens[0], "Level");
 }
 
+// An eventDomain on AVR lowers to an ExecutionInterrupt _domainDefinition,
+// inherits PlatformInterruptDomain defaults, binds the pin's hardware ISR
+// vector, and allows cross-domain signals with PlatformLoopDomain.
+TEST(CodeValidator, EventDomainLowersToInterruptDomainAndBindsIsrVector) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  const std::string progFile = "temp_validator_event_prog.stride";
+  {
+    std::ofstream out(progFile);
+    out << R"(
+use AVR version 1.0 on ArduinoUno
+import Gpio
+import DigitalIO
+import ArduinoUno
+
+gpioPin Button { pin: ArduinoUno::D2 mode: Gpio::PinInput pull: Gpio::PullUp interrupt: Gpio::InterruptFalling }
+gpioPin Led    { pin: ArduinoUno::D8 mode: Gpio::PinOutput initial: off }
+
+eventDomain ButtonIsr {
+    trigger: Button
+}
+
+switch Pressed { domain: ButtonIsr default: off }
+on >> Pressed;
+Pressed >> DigitalIO::DigitalOut(pin: Led);
+
+switch SeenInLoop { domain: PlatformLoopDomain default: off }
+Pressed >> SeenInLoop;
+)";
+  }
+
+  ASTNode tree = AST::parseFile(progFile.c_str());
+  ASSERT_NE(tree, nullptr);
+  ASTFunctions::preprocess(tree);
+  CodeResolver resolver(tree, strideroot);
+  resolver.process();
+  std::remove(progFile.c_str());
+
+  for (const auto &e : resolver.getErrors()) {
+    EXPECT_EQ(e.severity, LangError::Warning) << e.getErrorText();
+  }
+
+  auto domDecl = ASTQuery::findDeclarationByName("ButtonIsr", {}, tree);
+  ASSERT_NE(domDecl, nullptr);
+  EXPECT_EQ(domDecl->getEntityType(), "_domainDefinition");
+  auto execProp = domDecl->getPropertyValue("execution");
+  ASSERT_NE(execProp, nullptr);
+  bool isInterrupt =
+      ASTQuery::getNodeName(execProp).find("ExecutionInterrupt") !=
+          std::string::npos ||
+      (execProp->getCompilerProperty("resolvedFrom") &&
+       ASTQuery::getNodeName(execProp->getCompilerProperty("resolvedFrom"))
+               .find("ExecutionInterrupt") != std::string::npos) ||
+      (execProp->getNodeType() == AST::Int &&
+       std::static_pointer_cast<ValueNode>(execProp)->getIntValue() == 1);
+  EXPECT_TRUE(isInterrupt);
+  auto vecProp = domDecl->getCompilerProperty("isrVector");
+  ASSERT_NE(vecProp, nullptr);
+  EXPECT_EQ(ASTQuery::valueText(vecProp), "INT0_vect");
+
+  CodeValidator validator(tree);
+  for (const auto &e : validator.getErrors()) {
+    EXPECT_NE(e.type, LangError::MissingDomainResource) << e.getErrorText();
+    EXPECT_NE(e.type, LangError::InvalidCrossDomainAccess) << e.getErrorText();
+    EXPECT_NE(e.type, LangError::UnresolvedRate) << e.getErrorText();
+    EXPECT_NE(e.type, LangError::ConstraintFail) << e.getErrorText();
+  }
+}
+
+// An eventDomain triggering on a gpioPin with interrupt: InterruptNone is
+// rejected with a clear error.
+TEST(CodeValidator, EventDomainRejectsNonInterruptPinTrigger) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  const std::string progFile = "temp_validator_bad_event_prog.stride";
+  {
+    std::ofstream out(progFile);
+    out << R"(
+use AVR version 1.0 on ArduinoUno
+import Gpio
+import ArduinoUno
+
+gpioPin PlainIn { pin: ArduinoUno::D2 mode: Gpio::PinInput pull: Gpio::PullUp }
+
+eventDomain PlainIsr {
+    trigger: PlainIn
+}
+
+switch Flag { domain: PlainIsr default: off }
+on >> Flag;
+)";
+  }
+
+  ASTNode tree = AST::parseFile(progFile.c_str());
+  ASSERT_NE(tree, nullptr);
+  ASTFunctions::preprocess(tree);
+  CodeResolver resolver(tree, strideroot);
+  resolver.process();
+  std::remove(progFile.c_str());
+
+  EXPECT_FALSE(resolver.getErrors().empty());
+  bool foundMsg = false;
+  for (const auto &e : resolver.getErrors()) {
+    if (!e.errorTokens.empty() &&
+        e.errorTokens[0].find("InterruptNone") != std::string::npos) {
+      foundMsg = true;
+    }
+  }
+  EXPECT_TRUE(foundMsg);
+}
+
+TEST(CodeValidator, PicoEventDomainLowersToInterruptDomainAndBindsBank0Vector) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  const std::string progFile = "temp_validator_pico_event_prog.stride";
+  {
+    std::ofstream out(progFile);
+    out << R"(
+use Pico version 1.0 on RaspberryPiPico
+import Gpio
+import DigitalIO
+import RaspberryPiPico
+
+gpioPin Button { pin: RaspberryPiPico::GP14 mode: Gpio::PinInput pull: Gpio::PullUp interrupt: Gpio::InterruptFalling }
+gpioPin Led    { pin: RaspberryPiPico::LED  mode: Gpio::PinOutput initial: off }
+
+eventDomain ButtonIsr {
+    trigger: Button
+    priority: 1
+}
+
+switch Pressed { domain: ButtonIsr default: off }
+Pressed >> Not() >> Pressed;
+Pressed >> DigitalIO::DigitalOut(pin: Led);
+)";
+  }
+
+  ASTNode tree = AST::parseFile(progFile.c_str());
+  ASSERT_NE(tree, nullptr);
+  ASTFunctions::preprocess(tree);
+  CodeResolver resolver(tree, strideroot);
+  resolver.process();
+  std::remove(progFile.c_str());
+
+  for (const auto &e : resolver.getErrors()) {
+    EXPECT_EQ(e.severity, LangError::Warning) << e.getErrorText();
+  }
+
+  auto domDecl = ASTQuery::findDeclarationByName("ButtonIsr", {}, tree);
+  ASSERT_NE(domDecl, nullptr);
+  EXPECT_EQ(domDecl->getEntityType(), "_domainDefinition");
+  auto vecProp = domDecl->getCompilerProperty("isrVector");
+  ASSERT_NE(vecProp, nullptr);
+  EXPECT_EQ(ASTQuery::valueText(vecProp), "IO_IRQ_BANK0");
+}
+

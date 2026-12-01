@@ -954,6 +954,10 @@ void ResolvedHardware::ensureGpioCache() const {
                                .value_or(0));
     }
     port.driverAccess = optionName(value("access")) == "AccessDriver";
+    if (auto iv = value("interruptVector");
+        iv && iv->getNodeType() == AST::String) {
+      port.interruptVector = ASTQuery::valueText(iv);
+    }
     // Fields the port lists are absolute; the layout's are offsets.
     const bool ownFields = decl->getPropertyValue("fields") != nullptr;
     for (const auto &fieldItem : listItems(value("fields"))) {
@@ -1092,6 +1096,12 @@ void ResolvedHardware::ensureGpioCache() const {
             pin.interruptSource = isrc;
           }
         }
+      }
+    }
+    if (pin.interruptVector.empty()) {
+      if (const auto gp = gpioPort(pin.port);
+          gp && !gp->interruptVector.empty()) {
+        pin.interruptVector = gp->interruptVector;
       }
     }
     pin.routes.insert(pin.routes.end(), anyRoutes.begin(), anyRoutes.end());

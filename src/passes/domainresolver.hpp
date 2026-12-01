@@ -23,6 +23,7 @@ public:
   explicit DomainResolver(ResolverContext &ctx) : m_ctx(ctx) {}
 
   void resolveDomainAliases();
+  void lowerEventDomains();
   void processDomains();
 
 private:

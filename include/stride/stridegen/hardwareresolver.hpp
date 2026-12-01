@@ -93,6 +93,7 @@ struct GpioPort {
   std::optional<int64_t> enableRegister;
   int enableBit = 0;
   bool driverAccess = false;
+  std::string interruptVector;
   std::vector<GpioField> fields;
 };
 

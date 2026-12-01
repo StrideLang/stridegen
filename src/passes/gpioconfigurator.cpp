@@ -157,7 +157,9 @@ void GpioConfigurator::processGpio() {
 
   // Attach hardware ISR vectors to interrupt-enabled gpioPins and domains
   std::map<std::string, std::string> pinIsrVectors;
+  std::map<std::string, std::string> pinInterruptModes;
   for (size_t i = 0; i < pinDecls.size(); ++i) {
+    pinInterruptModes[pinDecls[i]->getName()] = configs[i].interrupt;
     if (configs[i].interrupt == "InterruptNone") {
       continue;
     }
@@ -168,32 +170,68 @@ void GpioConfigurator::processGpio() {
           std::make_shared<ValueNode>(bp->interruptVector,
                                       pinDecls[i]->getFilename().c_str(),
                                       pinDecls[i]->getLine()));
+      pinDecls[i]->setCompilerProperty(
+          "gpioPinBit",
+          std::make_shared<ValueNode>(static_cast<int64_t>(bp->bit),
+                                      pinDecls[i]->getFilename().c_str(),
+                                      pinDecls[i]->getLine()));
+      pinDecls[i]->setCompilerProperty(
+          "gpioInterruptKind",
+          std::make_shared<ValueNode>(configs[i].interrupt,
+                                      pinDecls[i]->getFilename().c_str(),
+                                      pinDecls[i]->getLine()));
       pinIsrVectors[pinDecls[i]->getName()] = bp->interruptVector;
     }
   }
-  if (!pinIsrVectors.empty()) {
-    for (const auto &child : m_ctx.tree->getChildren()) {
-      if (!child || child->getNodeType() != AST::Declaration) {
-        continue;
+  for (const auto &child : m_ctx.tree->getChildren()) {
+    if (!child || child->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto domDecl = std::static_pointer_cast<DeclarationNode>(child);
+    const std::string &et = domDecl->getEntityType();
+    if (et != "_domainDefinition" && et != "gameDefinition") {
+      continue;
+    }
+    if (auto trigProp = domDecl->getPropertyValue("trigger")) {
+      std::string trigName = ASTQuery::getNodeName(trigProp);
+      auto sep = trigName.rfind("::");
+      if (sep != std::string::npos) {
+        trigName = trigName.substr(sep + 2);
       }
-      auto domDecl = std::static_pointer_cast<DeclarationNode>(child);
-      const std::string &et = domDecl->getEntityType();
-      if (et != "_domainDefinition" && et != "gameDefinition") {
-        continue;
-      }
-      if (auto trigProp = domDecl->getPropertyValue("trigger")) {
-        std::string trigName = ASTQuery::getNodeName(trigProp);
-        auto sep = trigName.rfind("::");
-        if (sep != std::string::npos) {
-          trigName = trigName.substr(sep + 2);
+      auto it = pinIsrVectors.find(trigName);
+      if (it != pinIsrVectors.end()) {
+        domDecl->setCompilerProperty(
+            "isrVector",
+            std::make_shared<ValueNode>(it->second,
+                                        domDecl->getFilename().c_str(),
+                                        domDecl->getLine()));
+      } else if (auto modeIt = pinInterruptModes.find(trigName);
+                 modeIt != pinInterruptModes.end()) {
+        auto execProp = domDecl->getPropertyValue("execution");
+        bool isIsr = false;
+        if (execProp && execProp->getNodeType() != AST::None) {
+          if (auto origin = execProp->getCompilerProperty("resolvedFrom")) {
+            isIsr = ASTQuery::getNodeName(origin).find("ExecutionInterrupt") !=
+                    std::string::npos;
+          } else if (execProp->getNodeType() == AST::Int) {
+            isIsr = std::static_pointer_cast<ValueNode>(execProp)->getIntValue() == 1;
+          } else {
+            isIsr = ASTQuery::getNodeName(execProp).find("ExecutionInterrupt") !=
+                    std::string::npos;
+          }
         }
-        auto it = pinIsrVectors.find(trigName);
-        if (it != pinIsrVectors.end()) {
-          domDecl->setCompilerProperty(
-              "isrVector",
-              std::make_shared<ValueNode>(it->second,
-                                          domDecl->getFilename().c_str(),
-                                          domDecl->getLine()));
+        if (isIsr) {
+          if (modeIt->second == "InterruptNone") {
+            addError(domDecl->getFilename(), domDecl->getLine(),
+                     "interrupt domain '" + domDecl->getName() +
+                         "' triggers on gpioPin '" + trigName +
+                         "', which has interrupt: InterruptNone");
+          } else {
+            addError(domDecl->getFilename(), domDecl->getLine(),
+                     "interrupt domain '" + domDecl->getName() +
+                         "' triggers on gpioPin '" + trigName +
+                         "', which has no hardware interrupt vector on this device");
+          }
         }
       }
     }

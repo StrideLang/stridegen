@@ -142,6 +142,173 @@ void DomainResolver::resolveDomainAliases() {
   }
 }
 
+void DomainResolver::lowerEventDomains() {
+  if (!m_ctx.tree) {
+    return;
+  }
+
+  std::vector<std::shared_ptr<DeclarationNode>> eventDomains;
+  for (const auto &node : m_ctx.tree->getChildren()) {
+    if (node && node->getNodeType() == AST::Declaration) {
+      auto decl = std::static_pointer_cast<DeclarationNode>(node);
+      if (decl->getEntityType() == "eventDomain") {
+        eventDomains.push_back(decl);
+      }
+    }
+  }
+  if (eventDomains.empty()) {
+    return;
+  }
+
+  auto findDecl =
+      [&](const std::string &name) -> std::shared_ptr<DeclarationNode> {
+    if (auto decl = ASTQuery::findDeclarationByName(name, {}, m_ctx.tree, {})) {
+      return decl;
+    }
+    if (m_ctx.system) {
+      for (const auto &objects : m_ctx.system->getImportTrees()) {
+        if (auto decl = ASTQuery::findDeclarationByName(
+                name, {{nullptr, objects.second}}, nullptr, {})) {
+          return decl;
+        }
+      }
+    }
+    return nullptr;
+  };
+
+  auto resolveDomainOrAlias =
+      [&](const std::string &name) -> std::shared_ptr<DeclarationNode> {
+    auto decl = findDecl(name);
+    std::set<std::string> seen;
+    while (decl && decl->getEntityType() == "alias") {
+      if (!seen.insert(decl->getName()).second) {
+        return nullptr;
+      }
+      auto target = decl->getPropertyValue("entity");
+      if (!target || target->getNodeType() != AST::Entity) {
+        return nullptr;
+      }
+      decl = findDecl(ASTQuery::getNodeName(target));
+    }
+    if (decl && decl->getEntityType() == "_domainDefinition") {
+      return decl;
+    }
+    return nullptr;
+  };
+
+  auto templateDom = resolveDomainOrAlias("PlatformInterruptDomain");
+  auto rootDom = resolveDomainOrAlias("RootDomain");
+  if (!templateDom) {
+    templateDom = rootDom;
+  }
+
+  auto isMissingOrNone = [](const ASTNode &n) {
+    return !n || n->getNodeType() == AST::None;
+  };
+
+  for (const auto &decl : eventDomains) {
+    const char *file = decl->getFilename().c_str();
+    int line = decl->getLine();
+
+    if (templateDom) {
+      if (isMissingOrNone(decl->getPropertyValue("framework"))) {
+        if (auto fw = templateDom->getPropertyValue("framework")) {
+          decl->setPropertyValue("framework", fw->deepCopy());
+        }
+      }
+      if (isMissingOrNone(decl->getPropertyValue("parentDomain"))) {
+        if (auto pd = templateDom->getPropertyValue("parentDomain");
+            !isMissingOrNone(pd)) {
+          decl->setPropertyValue("parentDomain", pd->deepCopy());
+        } else if (rootDom) {
+          decl->setPropertyValue(
+              "parentDomain",
+              std::make_shared<EntityNode>(rootDom->getName(), file, line));
+        }
+      }
+      if (isMissingOrNone(decl->getPropertyValue("execution"))) {
+        if (auto ex = templateDom->getPropertyValue("execution");
+            !isMissingOrNone(ex)) {
+          decl->setPropertyValue("execution", ex->deepCopy());
+        } else {
+          decl->setPropertyValue(
+              "execution",
+              std::make_shared<EntityNode>("ExecutionInterrupt", file, line));
+        }
+      }
+      if (!decl->getPropertyValue("rate")) {
+        if (auto rate = templateDom->getPropertyValue("rate")) {
+          decl->setPropertyValue("rate", rate->deepCopy());
+        } else {
+          decl->setPropertyValue("rate", std::make_shared<ValueNode>(file, line));
+        }
+      }
+      auto reqProp = decl->getPropertyValue("requiresResources");
+      if (!reqProp || reqProp->getNodeType() != AST::List ||
+          reqProp->getChildren().empty()) {
+        if (auto tplReq = templateDom->getPropertyValue("requiresResources");
+            tplReq && tplReq->getNodeType() == AST::List &&
+            !tplReq->getChildren().empty()) {
+          decl->setPropertyValue("requiresResources", tplReq->deepCopy());
+        }
+      }
+      if (isMissingOrNone(decl->getPropertyValue("qualityPolicy"))) {
+        if (auto qp = templateDom->getPropertyValue("qualityPolicy");
+            !isMissingOrNone(qp)) {
+          decl->setPropertyValue("qualityPolicy", qp->deepCopy());
+        }
+      }
+      if (!decl->getPropertyValue("sleepModule")) {
+        if (auto sm = templateDom->getPropertyValue("sleepModule")) {
+          decl->setPropertyValue("sleepModule", sm->deepCopy());
+        }
+      }
+    } else {
+      if (isMissingOrNone(decl->getPropertyValue("execution"))) {
+        decl->setPropertyValue(
+            "execution",
+            std::make_shared<EntityNode>("ExecutionInterrupt", file, line));
+      }
+      if (!decl->getPropertyValue("rate")) {
+        decl->setPropertyValue("rate", std::make_shared<ValueNode>(file, line));
+      }
+    }
+
+    // If the trigger names a hardware resource (e.g. a timer or peripheral IRQ
+    // resource), ensure it is also listed in requiresResources.
+    if (auto trigProp = decl->getPropertyValue("trigger");
+        trigProp && trigProp->getNodeType() == AST::Entity) {
+      std::string trigName = ASTQuery::getNodeName(trigProp);
+      if (auto trigDecl = findDecl(trigName);
+          trigDecl && (trigDecl->getEntityType() == "resource" ||
+                       trigDecl->getEntityType() == "domainResource")) {
+        auto reqList = decl->getPropertyValue("requiresResources");
+        std::shared_ptr<ListNode> list;
+        if (reqList && reqList->getNodeType() == AST::List) {
+          list = std::static_pointer_cast<ListNode>(reqList);
+        } else {
+          list = std::make_shared<ListNode>(file, line);
+          decl->setPropertyValue("requiresResources", list);
+        }
+        bool alreadyPresent = false;
+        for (const auto &item : list->getChildren()) {
+          if (ASTQuery::getNodeName(item) == trigName) {
+            alreadyPresent = true;
+            break;
+          }
+        }
+        if (!alreadyPresent) {
+          list->addChild(std::make_shared<EntityNode>(trigName, file, line));
+        }
+      }
+    }
+
+    decl->setEntityType("_domainDefinition");
+    decl->setCompilerProperty(
+        "isEventDomain", std::make_shared<ValueNode>(true, file, line));
+  }
+}
+
 void DomainResolver::processDomains() {
   std::vector<ASTNode> children = m_ctx.tree->getChildren();
   ScopeStack scopeStack;

@@ -182,11 +182,14 @@ std::vector<LangError> frameworkSupportWarnings(const StrideSystem &system,
 
 CodeResolver::CodeResolver(ASTNode tree, std::string striderootDir,
                            SystemConfiguration systemConfig,
-                           FeatureConfig featureConfig)
+                           FeatureConfig featureConfig,
+                           ComponentDiscoveryOptions componentOpts,
+                           std::vector<std::string> extraIncludePaths)
     : m_ctx(std::make_unique<ResolverContext>(ResolverContext{
           std::move(tree), nullptr, std::move(systemConfig),
           std::move(striderootDir), PlatformPolicyManager(),
-          std::move(featureConfig), {}, false, std::nullopt, {}})) {
+          std::move(featureConfig), std::move(componentOpts),
+          std::move(extraIncludePaths), {}, false, std::nullopt, {}})) {
   PlatformInitializer(*m_ctx).initializeSystemAndPolicies();
 }
 
@@ -225,6 +228,7 @@ void CodeResolver::process() {
 
   platformInit.processSystem();
   domainResolver.resolveDomainAliases();
+  domainResolver.lowerEventDomains();
   gpioConfigurator.processGpio();
   platformInit.declarePlatformConstants();
   if (m_ctx->hasErrors()) {
