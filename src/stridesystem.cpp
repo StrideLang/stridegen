@@ -106,12 +106,22 @@ StrideSystem::StrideSystem(std::string strideRoot, std::string systemName,
                            int majorVersion, int minorVersion,
                            std::vector<std::shared_ptr<ImportNode>> importList,
                            FeatureConfig featureConfig,
-                           std::vector<std::string> includePaths)
+                           std::vector<std::string> includePaths,
+                           ComponentDiscoveryOptions componentOpts)
     : m_strideRoot(std::move(strideRoot)),
       m_systemName(std::move(systemName)), m_majorVersion(majorVersion),
       m_minorVersion(minorVersion), m_featureConfig(std::move(featureConfig)),
       m_includePaths(std::move(includePaths)) {
   (void)importList;
+  if (componentOpts.strideRoot.empty()) {
+    componentOpts.strideRoot = m_strideRoot;
+  }
+  std::vector<std::string> compErrors;
+  m_componentRegistry.discover(componentOpts, &compErrors);
+  for (const auto &err : compErrors) {
+    m_warnings.push_back(err);
+  }
+
   if (m_systemName.empty()) {
     LOG_WARNING() << "No System specified." << std::endl;
   } else {
@@ -187,8 +197,25 @@ StrideSystem::StrideSystem(std::string strideRoot, std::string systemName,
         m_frameworks.push_back(std::make_shared<StrideFramework>(
             m_strideRoot, m_systemName, versionString, "", "", m_systemName));
       } else {
-        m_errors.push_back("System not found");
-        LOG_ERROR() << "System file not found: " << systemFile << std::endl;
+        bool foundInComponent = false;
+        for (const auto &hwComp : m_componentRegistry.hardwareComponents()) {
+          std::filesystem::path compPlatform =
+              std::filesystem::path(hwComp.platformsDir()) / m_systemName /
+              "Platform.stride";
+          if (std::filesystem::exists(compPlatform)) {
+            ASTNode platTree =
+                AST::parseFile(compPlatform.generic_string().c_str(), nullptr);
+            if (platTree) {
+              initializeFromSystemTree(platTree);
+              foundInComponent = true;
+              break;
+            }
+          }
+        }
+        if (!foundInComponent) {
+          m_errors.push_back("System not found");
+          LOG_ERROR() << "System file not found: " << systemFile << std::endl;
+        }
       }
     }
   }
@@ -211,6 +238,24 @@ StrideSystem::listAvailableSystems(const std::string &strideroot) {
       std::filesystem::is_directory(dir, ec)) {
     for (const auto &dirEntry : std::filesystem::directory_iterator(dir, ec)) {
       if (!ec && dirEntry.is_directory(ec)) {
+        outEntries.push_back(dirEntry.path().generic_string());
+      }
+    }
+  }
+  ComponentRegistry reg;
+  ComponentDiscoveryOptions opts;
+  opts.strideRoot = strideroot;
+  reg.discover(opts, nullptr);
+  for (const auto &hwComp : reg.hardwareComponents()) {
+    std::filesystem::path platDir(hwComp.platformsDir());
+    if (!std::filesystem::exists(platDir, ec) ||
+        !std::filesystem::is_directory(platDir, ec)) {
+      continue;
+    }
+    for (const auto &dirEntry :
+         std::filesystem::directory_iterator(platDir, ec)) {
+      if (!ec && dirEntry.is_directory(ec) &&
+          std::filesystem::exists(dirEntry.path() / "Platform.stride", ec)) {
         outEntries.push_back(dirEntry.path().generic_string());
       }
     }
@@ -613,6 +658,178 @@ StrideSystem::loadImportTree(const std::string &importName,
       auto fwnodes = fw->loadImport(importName, importAs);
       importedNodes.insert(importedNodes.begin(), fwnodes.begin(),
                            fwnodes.end());
+    }
+  }
+
+  // Check external components by root namespace segment.
+  std::string rootSeg = importName;
+  if (auto sep = importName.find("::"); sep != std::string::npos) {
+    rootSeg = importName.substr(0, sep);
+  }
+  auto matchingComps = m_componentRegistry.findByNamespace(rootSeg);
+  if (!matchingComps.empty()) {
+    // External components must never shadow standard library or framework
+    // modules.
+    if (!importedNodes.empty()) {
+      m_errors.push_back("External component '" + matchingComps[0].name +
+                         "' cannot shadow standard library or framework "
+                         "namespace '" +
+                         rootSeg + "'");
+    } else if (matchingComps.size() > 1) {
+      std::string msg = "Ambiguous import '" + importName +
+                        "' matched multiple external components:";
+      for (const auto &c : matchingComps) {
+        msg += " " + c.name + "@" + c.version + " (" + c.rootDir + ")";
+      }
+      m_errors.push_back(std::move(msg));
+      return {};
+    } else {
+      const auto &comp = matchingComps[0];
+      std::vector<std::pair<std::string, std::string>> activeFwChain;
+      for (const auto &fw : m_frameworks) {
+        activeFwChain.emplace_back(fw->getFramework(),
+                                   fw->getFrameworkVersion());
+        for (const auto &inh : fw->getInheritedList()) {
+          activeFwChain.push_back(inh);
+        }
+      }
+      std::string fwErr;
+      if (!ComponentRegistry::checkFrameworkCompatibility(comp, activeFwChain,
+                                                          fwErr)) {
+        m_errors.push_back(std::move(fwErr));
+        return {};
+      }
+      if (comp.strictExports && !comp.exports.empty()) {
+        bool exported = (importName == comp.namespaceName);
+        for (const auto &exp : comp.exports) {
+          if (exp == importName) {
+            exported = true;
+            break;
+          }
+        }
+        if (!exported) {
+          m_errors.push_back("Module '" + importName +
+                             "' is not exported by component '" + comp.name +
+                             "' (strictExports: on)");
+          return {};
+        }
+      }
+
+      std::vector<std::filesystem::path> candidateFiles;
+      if (importName == comp.namespaceName && !comp.entry.empty()) {
+        candidateFiles.push_back(std::filesystem::path(comp.rootDir) /
+                                 comp.entry);
+      } else {
+        std::string subPath = importName;
+        if (importName.rfind(comp.namespaceName + "::", 0) == 0) {
+          subPath = importName.substr(comp.namespaceName.size() + 2);
+        }
+        std::string relFile = subPath;
+        size_t pos = 0;
+        while ((pos = relFile.find("::", pos)) != std::string::npos) {
+          relFile.replace(pos, 2, "/");
+          pos += 1;
+        }
+        candidateFiles.push_back(std::filesystem::path(comp.srcDir()) /
+                                 (relFile + ".stride"));
+        if (subPath != importName) {
+          std::string fullRel = importName;
+          pos = 0;
+          while ((pos = fullRel.find("::", pos)) != std::string::npos) {
+            fullRel.replace(pos, 2, "/");
+            pos += 1;
+          }
+          candidateFiles.push_back(std::filesystem::path(comp.srcDir()) /
+                                   (fullRel + ".stride"));
+        }
+      }
+      for (const auto &[fwName, fwVer] : activeFwChain) {
+        (void)fwVer;
+        std::filesystem::path fwDir =
+            std::filesystem::path(comp.frameworksDir()) / fwName;
+        std::error_code ec;
+        if (std::filesystem::exists(fwDir, ec) &&
+            std::filesystem::is_directory(fwDir, ec)) {
+          for (const auto &entry :
+               std::filesystem::directory_iterator(fwDir, ec)) {
+            if (!ec && entry.is_regular_file(ec) &&
+                entry.path().extension() == ".stride") {
+              candidateFiles.push_back(entry.path());
+            }
+          }
+        }
+      }
+
+      const std::string effectiveRootNs =
+          importAs.empty() ? comp.namespaceName : importAs;
+      bool loadedAny = false;
+      for (const auto &filePath : candidateFiles) {
+        std::error_code ec;
+        if (!std::filesystem::exists(filePath, ec) ||
+            !std::filesystem::is_regular_file(filePath, ec)) {
+          continue;
+        }
+        ASTNode tree =
+            AST::parseFile(filePath.generic_string().c_str(), nullptr);
+        if (!tree) {
+          m_errors.push_back("Failed to parse component file: " +
+                             filePath.generic_string());
+          continue;
+        }
+        loadedAny = true;
+        auto pkgNodes = ASTQuery::getPackageNodes(tree);
+        if (!pkgNodes.empty()) {
+          const auto &segs = pkgNodes[0]->packageSegments();
+          if (!segs.empty() && segs[0] != comp.namespaceName) {
+            m_errors.push_back(
+                "Component file '" + filePath.generic_string() +
+                "' declares package '" + pkgNodes[0]->fullPackageName() +
+                "' which does not match component namespace '" +
+                comp.namespaceName + "'");
+            return {};
+          }
+        }
+        for (const auto &child : tree->getChildren()) {
+          if (!child || (child->getNodeType() != AST::Declaration &&
+                         child->getNodeType() != AST::ArrayDeclaration)) {
+            continue;
+          }
+          // Force component declarations into their namespace (never root).
+          if (!child->getCompilerProperty("namespaceTree")) {
+            child->appendToPropertyValue(
+                "namespaceTree",
+                std::make_shared<ValueNode>(effectiveRootNs, __FILE__,
+                                            __LINE__));
+            if (!pkgNodes.empty()) {
+              const auto &segs = pkgNodes[0]->packageSegments();
+              for (size_t i = 1; i < segs.size(); ++i) {
+                child->appendToPropertyValue(
+                    "namespaceTree",
+                    std::make_shared<ValueNode>(segs[i], __FILE__, __LINE__));
+              }
+            }
+          }
+          child->setCompilerProperty(
+              "_component_name",
+              std::make_shared<ValueNode>(comp.name, __FILE__, __LINE__));
+          child->setCompilerProperty(
+              "_component_version",
+              std::make_shared<ValueNode>(comp.version, __FILE__, __LINE__));
+          importedNodes.push_back(child);
+        }
+      }
+      if (loadedAny) {
+        bool alreadyActive = false;
+        for (const auto &ac : m_activeComponents) {
+          if (ac.name == comp.name && ac.version == comp.version) {
+            alreadyActive = true;
+            break;
+          }
+        }
+        if (!alreadyActive) {
+          m_activeComponents.push_back(comp);
+        }
+      }
     }
   }
 

@@ -25,6 +25,7 @@ set(TEST_SOURCES
   hardwareresolver_tests.cpp
   clocktree_tests.cpp
   pin_reservation_tests.cpp
+  component_tests.cpp
 )
 
 add_executable(stridegen_tests ${TEST_SOURCES})

@@ -7,6 +7,7 @@
 */
 
 #include "platforminitializer.hpp"
+#include "stride/stridegen/clocktree.hpp"
 
 #include "stride/parser/declarationnode.h"
 #include "stride/parser/entitynode.h"
@@ -53,11 +54,19 @@ void PlatformInitializer::initializeSystemAndPolicies() {
   }
 
   if (!systems.empty()) {
+    const auto &platformNode = systems.front();
+    m_ctx.system = std::make_shared<StrideSystem>(
+        m_ctx.striderootDir, platformNode->platformName(),
+        platformNode->majorVersion(), platformNode->minorVersion(), importList,
+        m_ctx.featureConfig, includePaths);
+    m_ctx.system->setSystemConfiguration(m_ctx.systemConfig);
+
     // Hardware files don't belong to a platform, so a rig may import any
     // board, device or core, from the folders the resolver searches.
     HardwareResolver resolver(m_ctx.striderootDir);
+    resolver.addComponents(m_ctx.system->componentRegistry());
     for (const auto &group :
-         resolver.libraryFolders(systems.front()->platformName())) {
+         resolver.libraryFolders(platformNode->platformName())) {
       for (const auto &folder : group) {
         for (const char *sub : {"boards", "devices", "cores"}) {
           const auto dir = std::filesystem::path(folder) / sub;
@@ -67,15 +76,6 @@ void PlatformInitializer::initializeSystemAndPolicies() {
         }
       }
     }
-  }
-
-  if (!systems.empty()) {
-    const auto &platformNode = systems.front();
-    m_ctx.system = std::make_shared<StrideSystem>(
-        m_ctx.striderootDir, platformNode->platformName(),
-        platformNode->majorVersion(), platformNode->minorVersion(), importList,
-        m_ctx.featureConfig, includePaths);
-    m_ctx.system->setSystemConfiguration(m_ctx.systemConfig);
 
     std::string targetDev;
     if (!platformNode->hwPlatforms().empty()) {
@@ -115,26 +115,36 @@ void PlatformInitializer::processSystem() {
     }
   }
 
-  if (m_ctx.system && !m_ctx.system->systemName().empty()) {
+  if (m_ctx.system) {
     for (const auto &import : importList) {
       m_ctx.system->loadImportTree(ASTQuery::getImportPath(import),
                                    import->importAlias());
     }
+    const std::string file = m_ctx.tree ? m_ctx.tree->getFilename() : "";
+    for (const auto &err : m_ctx.system->getErrors()) {
+      m_ctx.addError(LangError::SystemError, file, 0, {err}, LangError::Error);
+    }
+    for (const auto &warn : m_ctx.system->getWarnings()) {
+      m_ctx.addError(LangError::SystemError, file, 0, {warn},
+                     LangError::Warning);
+    }
 
-    auto platformDomain = m_ctx.system->getPlatformDomain();
-    if (platformDomain) {
-      std::string domainName = ASTQuery::getNodeName(platformDomain);
-      auto existingDomain =
-          ASTQuery::findDeclarationByName(domainName, {}, m_ctx.tree,
-                                          platformDomain->getNamespaceList());
-      if (!existingDomain) {
-        for (const auto &objects : m_ctx.system->getImportTrees()) {
-          auto domainDecl = ASTQuery::findDeclarationByName(
-              domainName, {{nullptr, objects.second}}, nullptr,
-              platformDomain->getNamespaceList());
-          if (domainDecl) {
-            m_ctx.tree->addChild(domainDecl);
-            break;
+    if (!m_ctx.system->systemName().empty()) {
+      auto platformDomain = m_ctx.system->getPlatformDomain();
+      if (platformDomain) {
+        std::string domainName = ASTQuery::getNodeName(platformDomain);
+        auto existingDomain =
+            ASTQuery::findDeclarationByName(domainName, {}, m_ctx.tree,
+                                            platformDomain->getNamespaceList());
+        if (!existingDomain) {
+          for (const auto &objects : m_ctx.system->getImportTrees()) {
+            auto domainDecl = ASTQuery::findDeclarationByName(
+                domainName, {{nullptr, objects.second}}, nullptr,
+                platformDomain->getNamespaceList());
+            if (domainDecl) {
+              m_ctx.tree->addChild(domainDecl);
+              break;
+            }
           }
         }
       }
@@ -154,6 +164,9 @@ PlatformInitializer::ensureHardwareResolved() {
   }
   auto systemNode = systems.front();
   HardwareResolver hardwareResolver(m_ctx.striderootDir);
+  if (m_ctx.system) {
+    hardwareResolver.addComponents(m_ctx.system->componentRegistry());
+  }
   if (m_ctx.tree) {
     std::error_code ec;
     std::filesystem::path programPath = m_ctx.tree->getFilename();
@@ -245,14 +258,23 @@ void PlatformInitializer::declarePlatformConstants() {
   if (!hardware) {
     return;
   }
-  auto clock = hardware->intProperty("clock");
-  if (!clock) {
-    return;
-  }
   auto systemNode = systems.front();
   const std::string fileName = systemNode->getFilename();
   const char *file = fileName.c_str();
   const int line = systemNode->getLine();
+  // From the clock tree when the hardware has one, so the constant is the
+  // clock the hardware really runs at. A device built without its board
+  // lacks the board's crystal, and gets no constant, as hardware without a
+  // clock did before.
+  const CoreClock core = coreClock(*hardware);
+  if (!core.hz) {
+    if (hasClockTree(*hardware) && !core.needsBoard) {
+      m_ctx.addError(LangError::InvalidHardware, fileName, line,
+                     {core.error});
+    }
+    return;
+  }
+  const std::optional<int64_t> clock = core.hz;
   auto properties = std::make_shared<ListNode>(file, line);
   properties->addChild(std::make_shared<PropertyNode>(
       "value", std::make_shared<ValueNode>(*clock, file, line), file, line));
@@ -261,7 +283,8 @@ void PlatformInitializer::declarePlatformConstants() {
   properties->addChild(std::make_shared<PropertyNode>(
       "meta",
       std::make_shared<ValueNode>(
-          std::string("The core clock in Hz, from the board (or its device)"),
+          std::string("The core clock in Hz, from the hardware's clock tree "
+                      "(or its clock)"),
           file, line),
       file, line));
   m_ctx.tree->addChild(std::make_shared<DeclarationNode>(name, "constant",

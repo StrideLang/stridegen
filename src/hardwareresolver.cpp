@@ -20,6 +20,7 @@
 */
 
 #include "stride/stridegen/hardwareresolver.hpp"
+#include "stride/stridegen/componentregistry.hpp"
 #include "stride/parser/propertynode.h"
 #include "stride/parser/valuenode.h"
 #include "stride/utils/astquery.h"
@@ -1288,32 +1289,78 @@ std::vector<std::string> subdirectoryNames(const std::filesystem::path &root) {
 } // namespace
 
 std::vector<std::string> HardwareResolver::platformNames() const {
-  return subdirectoryNames(std::filesystem::path(m_strideroot) / "platforms");
+  std::vector<std::string> names =
+      subdirectoryNames(std::filesystem::path(m_strideroot) / "platforms");
+  for (const auto &compRoot : m_componentRoots) {
+    for (const auto &name :
+         subdirectoryNames(std::filesystem::path(compRoot) / "platforms")) {
+      if (!contains(names, name)) {
+        names.push_back(name);
+      }
+    }
+  }
+  std::sort(names.begin(), names.end());
+  return names;
 }
 
 std::vector<std::string> HardwareResolver::hardwareFamilies() const {
-  return subdirectoryNames(std::filesystem::path(m_strideroot) / "hardware");
+  std::vector<std::string> families =
+      subdirectoryNames(std::filesystem::path(m_strideroot) / "hardware");
+  for (const auto &compRoot : m_componentRoots) {
+    for (const auto &family :
+         subdirectoryNames(std::filesystem::path(compRoot) / "hardware")) {
+      if (!contains(families, family)) {
+        families.push_back(family);
+      }
+    }
+  }
+  std::sort(families.begin(), families.end());
+  return families;
 }
 
 std::vector<std::vector<std::string>>
 HardwareResolver::libraryFolders(const std::string &platformName) const {
   std::vector<std::vector<std::string>> groups;
   std::vector<std::string> families;
-  for (const auto &family : hardwareFamilies()) {
+  for (const auto &family :
+       subdirectoryNames(std::filesystem::path(m_strideroot) / "hardware")) {
     families.push_back(m_strideroot + "/hardware/" + family);
+  }
+  for (const auto &compRoot : m_componentRoots) {
+    for (const auto &family :
+         subdirectoryNames(std::filesystem::path(compRoot) / "hardware")) {
+      families.push_back(compRoot + "/hardware/" + family);
+    }
   }
   groups.push_back(families);
   // Before hardware/ existed, boards, devices and cores sat in the folder of
   // the platform that ran them, with shared cores in strideroot/cores. A root
   // or component laid out that way still works, in its old order.
   if (!platformName.empty()) {
-    groups.push_back({m_strideroot + "/platforms/" + platformName});
+    std::vector<std::string> activePlatform{m_strideroot + "/platforms/" +
+                                            platformName};
+    for (const auto &compRoot : m_componentRoots) {
+      std::string p = compRoot + "/platforms/" + platformName;
+      if (std::filesystem::exists(p)) {
+        activePlatform.push_back(p);
+      }
+    }
+    groups.push_back(std::move(activePlatform));
   }
   groups.push_back({m_strideroot});
   std::vector<std::string> others;
-  for (const auto &platform : platformNames()) {
+  for (const auto &platform :
+       subdirectoryNames(std::filesystem::path(m_strideroot) / "platforms")) {
     if (platform != platformName) {
       others.push_back(m_strideroot + "/platforms/" + platform);
+    }
+  }
+  for (const auto &compRoot : m_componentRoots) {
+    for (const auto &platform :
+         subdirectoryNames(std::filesystem::path(compRoot) / "platforms")) {
+      if (platform != platformName) {
+        others.push_back(compRoot + "/platforms/" + platform);
+      }
     }
   }
   groups.push_back(others);
@@ -1323,42 +1370,52 @@ HardwareResolver::libraryFolders(const std::string &platformName) const {
 std::vector<std::string>
 HardwareResolver::platformsSupporting(const ResolvedHardware &hardware) const {
   std::vector<std::string> platforms;
-  for (const auto &platformName : platformNames()) {
-    const std::string path =
-        m_strideroot + "/platforms/" + platformName + "/Platform.stride";
-    if (!std::filesystem::exists(path)) {
-      continue;
-    }
-    auto tree = AST::parseFile(path.c_str(), nullptr);
-    if (!tree) {
-      continue;
-    }
-    for (const auto &child : tree->getChildren()) {
-      if (!child || child->getNodeType() != AST::Declaration) {
+  std::vector<std::string> roots;
+  roots.push_back(m_strideroot);
+  roots.insert(roots.end(), m_componentRoots.begin(), m_componentRoots.end());
+
+  for (const auto &root : roots) {
+    for (const auto &platformName :
+         subdirectoryNames(std::filesystem::path(root) / "platforms")) {
+      const std::string path =
+          root + "/platforms/" + platformName + "/Platform.stride";
+      if (!std::filesystem::exists(path)) {
         continue;
       }
-      auto decl = std::static_pointer_cast<DeclarationNode>(child);
-      if (decl->getEntityType() != "platform") {
+      auto tree = AST::parseFile(path.c_str(), nullptr);
+      if (!tree) {
         continue;
       }
-      std::vector<std::string> devices;
-      if (auto list = decl->getPropertyValue("supportedDevices");
-          list && list->getNodeType() == AST::List) {
-        for (const auto &item : list->getChildren()) {
-          devices.push_back(ASTQuery::valueText(item));
+      for (const auto &child : tree->getChildren()) {
+        if (!child || child->getNodeType() != AST::Declaration) {
+          continue;
         }
+        auto decl = std::static_pointer_cast<DeclarationNode>(child);
+        if (decl->getEntityType() != "platform") {
+          continue;
+        }
+        std::vector<std::string> devices;
+        if (auto list = decl->getPropertyValue("supportedDevices");
+            list && list->getNodeType() == AST::List) {
+          for (const auto &item : list->getChildren()) {
+            devices.push_back(ASTQuery::valueText(item));
+          }
+        }
+        devices.push_back(
+            ASTQuery::valueText(decl->getPropertyValue("defaultDevice")));
+        if (std::any_of(devices.begin(), devices.end(),
+                        [&](const std::string &device) {
+                          return !device.empty() && hardware.hasLayer(device);
+                        })) {
+          if (!contains(platforms, platformName)) {
+            platforms.push_back(platformName);
+          }
+        }
+        break;
       }
-      devices.push_back(
-          ASTQuery::valueText(decl->getPropertyValue("defaultDevice")));
-      if (std::any_of(devices.begin(), devices.end(),
-                      [&](const std::string &device) {
-                        return !device.empty() && hardware.hasLayer(device);
-                      })) {
-        platforms.push_back(platformName);
-      }
-      break;
     }
   }
+  std::sort(platforms.begin(), platforms.end());
   return platforms;
 }
 
@@ -1428,6 +1485,45 @@ HardwareResolver::findLayer(const std::string &platformName,
       }
     }
     if (found.size() > 1) {
+      auto isFromComponentRoot = [&](const HardwareLayer &layer) {
+        for (const auto &compRoot : m_componentRoots) {
+          if (!compRoot.empty() && layer.path.rfind(compRoot, 0) == 0) {
+            return true;
+          }
+        }
+        return false;
+      };
+      auto isFromStrideRoot = [&](const HardwareLayer &layer) {
+        return !isFromComponentRoot(layer) && !m_strideroot.empty() &&
+               layer.path.rfind(m_strideroot, 0) == 0;
+      };
+      bool hasBuiltIn = false;
+      bool hasExternal = false;
+      for (const auto &layer : found) {
+        if (isFromStrideRoot(layer)) {
+          hasBuiltIn = true;
+        } else {
+          hasExternal = true;
+        }
+      }
+      if (hasBuiltIn && hasExternal && !m_allowHardwareOverride) {
+        if (error) {
+          std::string message =
+              "hardware component cannot shadow built-in '" + name + "':";
+          for (const auto &layer : found) {
+            message += " " + layer.path;
+          }
+          *error = message;
+        }
+        return std::nullopt;
+      }
+      if (hasBuiltIn && hasExternal && m_allowHardwareOverride) {
+        for (const auto &layer : found) {
+          if (!isFromStrideRoot(layer)) {
+            return layer;
+          }
+        }
+      }
       if (error) {
         std::string message =
             "'" + name + "' is declared in more than one place:";
@@ -1736,6 +1832,18 @@ HardwareResolver::checkHardware(const ResolvedHardware &hardware) const {
 void HardwareResolver::addSearchDirectory(const std::string &dir) {
   if (!dir.empty() && !contains(m_searchDirectories, dir)) {
     m_searchDirectories.push_back(dir);
+  }
+}
+
+void HardwareResolver::addComponentRoot(const std::string &componentRoot) {
+  if (!componentRoot.empty() && !contains(m_componentRoots, componentRoot)) {
+    m_componentRoots.push_back(componentRoot);
+  }
+}
+
+void HardwareResolver::addComponents(const ComponentRegistry &registry) {
+  for (const auto &comp : registry.hardwareComponents()) {
+    addComponentRoot(comp.rootDir);
   }
 }
 

@@ -33,6 +33,8 @@
 
 namespace strd {
 
+class ComponentRegistry;
+
 // The three layers of a hardware description. Each layer names the one
 // below it with `overlays:`. Boards are declared as `hardwareBoard`, since
 // `board` is a game library type:
@@ -333,6 +335,15 @@ public:
     return m_searchDirectories;
   }
 
+  void addComponentRoot(const std::string &componentRoot);
+  void addComponents(const ComponentRegistry &registry);
+  const std::vector<std::string> &componentRoots() const {
+    return m_componentRoots;
+  }
+  void setAllowHardwareOverride(bool allow) {
+    m_allowHardwareOverride = allow;
+  }
+
   // GPIO planning & validation ---------------------------------------------
   static std::vector<GpioError>
   checkGpioPins(const ResolvedHardware &hardware,
@@ -346,6 +357,8 @@ public:
 private:
   std::string m_strideroot;
   std::vector<std::string> m_searchDirectories;
+  std::vector<std::string> m_componentRoots;
+  bool m_allowHardwareOverride = false;
 };
 
 } // namespace strd

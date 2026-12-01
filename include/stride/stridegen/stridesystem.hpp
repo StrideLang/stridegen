@@ -34,6 +34,7 @@
 
 #include "stride/parser/strideparser.h"
 
+#include "stride/stridegen/componentregistry.hpp"
 #include "stride/stridegen/strideframework.hpp"
 #include "stride/stridegen/systemconfiguration.hpp"
 #include "stride/utils/featureresolver.h"
@@ -48,7 +49,8 @@ public:
                int minorVersion,
                std::vector<std::shared_ptr<ImportNode>> importList,
                FeatureConfig featureConfig = FeatureConfig(),
-               std::vector<std::string> includePaths = {});
+               std::vector<std::string> includePaths = {},
+               ComponentDiscoveryOptions componentOpts = ComponentDiscoveryOptions{});
   ~StrideSystem();
 
   static std::vector<std::string>
@@ -147,6 +149,13 @@ public:
     m_featureConfig = config;
   }
 
+  const ComponentRegistry &componentRegistry() const {
+    return m_componentRegistry;
+  }
+  const std::vector<ComponentManifest> &activeComponents() const {
+    return m_activeComponents;
+  }
+
 private:
   std::shared_ptr<DeclarationNode>
   findDataTypeInFramework(const std::shared_ptr<StrideFramework> &fw,
@@ -178,6 +187,8 @@ private:
   StrideLibrary m_library;
   FeatureConfig m_featureConfig;
   std::vector<std::string> m_includePaths;
+  ComponentRegistry m_componentRegistry;
+  std::vector<ComponentManifest> m_activeComponents;
 };
 } // namespace strd
 
