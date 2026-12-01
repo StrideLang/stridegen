@@ -148,6 +148,28 @@ CodeAnalysis::NodeRole CodeAnalysis::determineNodeRole(
           ASTQuery::isStorageEntity(entityDecl)) {
         return NodeRole::Persistent;
       }
+      // Internal module entities accessed from more than one internal domain
+      // must live in persistent/shared module state rather than stack locals.
+      if (funcDecl->getEntityType() == "module") {
+        std::set<std::string> touchedDomains;
+        for (const char *propName : {"reads", "writes"}) {
+          if (auto listProp = entityDecl->getCompilerProperty(propName)) {
+            for (const auto &domNode : listProp->getChildren()) {
+              if (!domNode || domNode->getNodeType() == AST::None) {
+                continue;
+              }
+              std::string domId =
+                  ASTQuery::getDomainIdentifier(domNode, scope, tree);
+              if (!domId.empty()) {
+                touchedDomains.insert(domId);
+              }
+            }
+          }
+        }
+        if (touchedDomains.size() > 1) {
+          return NodeRole::Persistent;
+        }
+      }
       return NodeRole::Internal;
     }
   }
