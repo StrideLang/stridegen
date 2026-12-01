@@ -88,7 +88,7 @@ TEST(StrideSystem, FrameworkDataTypeNames) {
     EXPECT_EQ(frameworkName(cpp.getFrameworkDataType("TestFramework", "Int")),
               "int32_t");
 
-    StrideSystem stm32(strideRoot, "SaturnM7", 1, 0, {});
+    StrideSystem stm32(strideRoot, "SaturnM7Cpp", 1, 0, {});
     EXPECT_EQ(frameworkName(stm32.getFrameworkDataType("STM32", "Real")),
               "float");
 

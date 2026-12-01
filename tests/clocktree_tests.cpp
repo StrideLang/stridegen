@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <map>
 
 using namespace strd;
 
@@ -50,6 +51,9 @@ public:
     std::ofstream(m_dir / (name + ".stride"))
         << "import " << base << "\nhardwareBoard " << name
         << " { overlays: " << base << "\n" << body << "\n}\n";
+  }
+  void file(const std::string &name, const std::string &text) {
+    std::ofstream(m_dir / (name + ".stride")) << text;
   }
   std::string path() const { return m_dir.generic_string(); }
 
@@ -100,12 +104,16 @@ TEST(ClockTree, StockHardwareMakesItsClock) {
               hw->chain().back().kind == HardwareKind::Board;
           if (!result.ok) {
             EXPECT_FALSE(board) << result.error;
-            EXPECT_NE(result.error.find("has no frequency"), std::string::npos)
-                << result.error;
+            EXPECT_TRUE(result.needsBoard) << result.error;
             continue;
           }
           EXPECT_FALSE(result.coreClock.empty()) << name << " has no coreClock";
-          EXPECT_EQ(result.coreHz, hw->intProperty("clock")) << name;
+          // A layer that states clock agrees with the tree.
+          const CoreClock core = coreClock(*hw);
+          EXPECT_EQ(core.hz, result.coreHz) << name << ": " << core.error;
+          // Every planned sequence passes the order checks.
+          auto plan = planClockStart(*hw, result);
+          EXPECT_TRUE(plan.ok) << name << ": " << plan.error;
           boards += board ? 1 : 0;
         }
       }
@@ -221,7 +229,7 @@ TEST(ClockTree, WhatTheChipCannotDoIsAnError) {
   // can state.
   rigs.add("UnevenPico", "RaspberryPiPico",
            "clockSettings: [clockSetting PllSysPostDiv1 { divide: 7 }]");
-  rigs.add("NoCrystal", "SaturnM7",
+  rigs.add("NoCrystal", "STM32F769BI",
            "clockSettings: [clockSetting PllSource { select: Hse }]");
   rigs.add("Loop", "STM32F4Discovery", R"(
     clockTree: [ mux PllSource {
@@ -469,5 +477,248 @@ TEST(ClockTree, TreeDataIsChecked) {
   expectError("UnknownClock",
               "USART2's clock Pclk9 is not a node of clockTree");
   expectError("TooFast", "TooFast: Hclk runs at 200 MHz, faster than "
-                         "setWaitStates allows (up to 168 MHz)");
+                         "setWaitStates allows (up to 168 MHz at vdd 3 V)");
+}
+
+namespace {
+
+// A made-up chip, so the order checks are tested apart from any vendor's
+// data: an RC oscillator, a crystal input, a PLL fed by it, a switch.
+const char *kClockChip = R"(
+import ClockTree
+device ClockChip {
+    overlays: CortexM4
+    coreClock: Sysclk
+    clockTree: [
+        oscillator Rc { frequency: 8000000 },
+        crystalInput Xt {
+            enableBit: { register: 0x1000 bit: 0 }
+            readyBit: { register: 0x1000 bit: 1 }
+        },
+        pll Pll {
+            input: Xt
+            multiplier: clockField { min: 2 max: 15 register: 0x1004 shift: 0 width: 4 }
+            enableBit: { register: 0x1000 bit: 8 }
+            readyBit: { register: 0x1000 bit: 9 }
+        },
+        mux Sysclk {
+            inputs: [Rc, Xt, Pll]
+            selectField: clockField { register: 0x1008 shift: 0 width: 2 encode: [0, 1, 2] }
+            statusField: clockField { register: 0x1008 shift: 2 width: 2 }
+        }
+    ]
+    clockSettings: [
+        clockSetting Pll { multiplier: 4 },
+        clockSetting Sysclk { select: Rc }
+    ]
+}
+)";
+
+const char *kWaitStates =
+    "setWaitStates { clock: Sysclk upTo: [16000000, 32000000] field: "
+    "clockField { register: 0x2000 shift: 0 width: 1 } }";
+
+} // namespace
+
+// What makes a sequence safe to run on any chip: every used node that needs
+// starting or setting is started and set, nothing runs from a clock before
+// it is set up, and wait states come before the clock goes up.
+TEST(ClockTree, SequenceOrderIsChecked) {
+  Rigs rigs;
+  rigs.file("ClockChip", kClockChip);
+  auto board = [&](const std::string &name, const std::string &select,
+                   const std::string &steps) {
+    rigs.add(name, "ClockChip",
+             "clockTree: [crystalInput Xt { frequency: 8000000 }]\n"
+             "clockSettings: [clockSetting Sysclk { select: " +
+                 select + " }]\nclockSequence: [" + steps + "]");
+  };
+  const std::string start = "startClock { node: Xt }";
+  const std::string pll = "configurePll { node: Pll }";
+  const std::string select = "selectInput { node: Sysclk }";
+  board("Good", "Pll", start + ", " + pll + ", " + kWaitStates + ", " + select);
+  board("UnusedCrystal", "Rc", start + ", " + select);
+  board("NoStart", "Xt", select);
+  board("NoSelect", "Xt", start);
+  board("NoPll", "Pll", start + ", " + select);
+  board("LatePll", "Pll", start + ", " + select + ", " + pll);
+  board("LateCrystal", "Pll", pll + ", " + start + ", " + select);
+  board("LateWaitStates", "Pll",
+        start + ", " + pll + ", " + select + ", " + kWaitStates);
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  std::string error;
+  // 8 MHz crystal * 4 = 32 MHz: one wait state, then the switch to Pll.
+  const std::vector<Op> good = {
+      M(0x1000, 0, 0x1),       W(0x1000, 0x2, 0x2),
+      M(0x1000, 0x100, 0),     W(0x1000, 0x200, 0),
+      M(0x1004, 0xF, 0x4),
+      M(0x1000, 0, 0x100),     W(0x1000, 0x200, 0x200),
+      M(0x2000, 0x1, 0x1),     W(0x2000, 0x1, 0x1),
+      M(0x1008, 0x3, 0x2),     W(0x1008, 0xC, 0x8)};
+  EXPECT_EQ(operations(resolver, "Good", error), good) << error;
+  // Running from Rc: the fitted crystal is never started.
+  const std::vector<Op> rc = {M(0x1008, 0x3, 0x0), W(0x1008, 0xC, 0x0)};
+  EXPECT_EQ(operations(resolver, "UnusedCrystal", error), rc) << error;
+
+  auto expectError = [&](const std::string &name, const std::string &text) {
+    std::string message;
+    auto ops = operations(resolver, name, message);
+    EXPECT_TRUE(ops.empty()) << name;
+    EXPECT_NE(message.find(text), std::string::npos) << name << ": " << message;
+  };
+  expectError("NoStart", "Xt is used but no step starts it: add startClock "
+                         "{ node: Xt } to clockSequence");
+  expectError("NoSelect", "Sysclk is used but no step writes its setting: add "
+                          "selectInput { node: Sysclk } to clockSequence");
+  expectError("NoPll", "Pll is used but no step starts it: add configurePll "
+                       "{ node: Pll } to clockSequence");
+  expectError("LatePll", "selectInput Sysclk runs from Pll before "
+                         "configurePll Pll sets it up; move it after");
+  expectError("LateCrystal", "configurePll Pll runs from Xt before startClock "
+                             "Xt sets it up; move it after");
+  expectError("LateWaitStates",
+              "setWaitStates Sysclk comes after selectInput Sysclk, which "
+              "changes Sysclk; prepare for a clock before it goes up");
+}
+
+// pico-sdk starts the RP2 clocks; the sequence gives it the tree's settings.
+TEST(ClockTree, PicoClocksGoToTheSdk) {
+  Rigs rigs;
+  // 12 MHz * 133 = 1596 MHz, / 6 / 2 = 133 MHz.
+  rigs.add("FastPico", "RaspberryPiPico",
+           "clockSettings: [clockSetting PllSys { multiplier: 133 }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+  auto definitions = [&](const std::string &name) {
+    std::map<std::string, int64_t> out;
+    auto tree = evaluate(resolver, name);
+    EXPECT_TRUE(tree.ok) << tree.error;
+    std::string error;
+    auto hw = resolver.resolve("", name, &error);
+    auto plan = planClockStart(*hw, tree);
+    EXPECT_TRUE(plan.ok) << plan.error;
+    EXPECT_TRUE(plan.operations.empty()) << name;
+    for (const auto &d : plan.definitions) {
+      out[d.name] = d.value;
+    }
+    return out;
+  };
+  const std::map<std::string, int64_t> pico = {
+      {"XOSC_HZ", 12000000},          {"PLL_SYS_REFDIV", 1},
+      {"PLL_SYS_VCO_FREQ_HZ", 1500000000}, {"PLL_SYS_POSTDIV1", 6},
+      {"PLL_SYS_POSTDIV2", 2},        {"SYS_CLK_HZ", 125000000},
+      {"PLL_USB_REFDIV", 1},          {"PLL_USB_VCO_FREQ_HZ", 1200000000},
+      {"PLL_USB_POSTDIV1", 5},        {"PLL_USB_POSTDIV2", 5},
+      {"USB_CLK_HZ", 48000000}};
+  EXPECT_EQ(definitions("RaspberryPiPico"), pico);
+  auto pico2 = definitions("RaspberryPiPico2");
+  EXPECT_EQ(pico2["SYS_CLK_HZ"], 150000000);
+  EXPECT_EQ(pico2["PLL_SYS_POSTDIV1"], 5);
+  auto fast = definitions("FastPico");
+  EXPECT_EQ(fast["PLL_SYS_VCO_FREQ_HZ"], 1596000000);
+  EXPECT_EQ(fast["SYS_CLK_HZ"], 133000000);
+}
+
+// The core clock all backends use comes from the tree; `clock` may only
+// agree with it.
+TEST(ClockTree, CoreClockComesFromTheTree) {
+  Rigs rigs;
+  rigs.add("WrongClock", "STM32F4Discovery", "clock: 100000000");
+  rigs.add("RightClock", "STM32F4Discovery", "clock: 168000000");
+  rigs.add("ProMini8", "ATmega328P",
+           "clockTree: [crystalInput Xtal { frequency: 8000000 }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+  auto core = [&](const std::string &name) {
+    std::string error;
+    auto hw = resolver.resolve("", name, &error);
+    EXPECT_TRUE(hw.has_value()) << error;
+    return hw ? coreClock(*hw) : CoreClock{};
+  };
+  EXPECT_EQ(core("STM32F4Discovery").hz, 168000000);
+  EXPECT_EQ(core("STM32F4Discovery").node, "Hclk");
+  EXPECT_EQ(core("RightClock").hz, 168000000);
+  auto wrong = core("WrongClock");
+  EXPECT_FALSE(wrong.hz);
+  EXPECT_NE(wrong.error.find("WrongClock: clock is 100 MHz but its clockTree "
+                             "makes Hclk 168 MHz; set clock: 168000000, or "
+                             "leave clock out"),
+            std::string::npos)
+      << wrong.error;
+  // A board with another crystal needs nothing else: F_CPU follows it.
+  EXPECT_EQ(core("ProMini8").hz, 8000000);
+  EXPECT_EQ(core("ArduinoUno").hz, 16000000);
+  // The bare chip has no crystal: no clock, and it says a board gives it.
+  auto chip = core("ATmega328P");
+  EXPECT_FALSE(chip.hz);
+  EXPECT_TRUE(chip.needsBoard);
+}
+
+// What a chip may run at depends on what the board feeds it. Rails are
+// named, so a device can depend on any of them.
+TEST(ClockTree, SupplyVoltageLimitsTheClocks) {
+  Rigs rigs;
+  rigs.add("ProMini16", "ATmega328P", R"(
+    supplies: { vdd: 3300 }
+    clockTree: [crystalInput Xtal { frequency: 16000000 }])");
+  rigs.add("ProMini8", "ATmega328P", R"(
+    supplies: { vdd: 3300 }
+    clockTree: [crystalInput Xtal { frequency: 8000000 }])");
+  rigs.add("LowUno", "ArduinoUno", "supplies: { vdd: 1500 }");
+  rigs.add("Disco2v5", "STM32F4Discovery", "supplies: { vdd: 2500 }");
+  rigs.add("Disco1v9", "STM32F4Discovery", "supplies: { vdd: 1900 }");
+  rigs.add("F7at2v5", "STM32F746GDiscovery", "supplies: { vdd: 2500 }");
+  rigs.file("ClockChip", kClockChip);
+  const std::string rated = R"(
+    clockTree: [
+        crystalInput Xt { frequency: 8000000 },
+        mux Sysclk { ratings: [clockRating { supply: "vddcore" from: 1000 to: 1200 max: 16000000 }] }
+    ]
+    clockSettings: [clockSetting Sysclk { select: Pll }]
+    clockSequence: [startClock { node: Xt }, configurePll { node: Pll }, selectInput { node: Sysclk }])";
+  rigs.add("NoCoreRail", "ClockChip", rated);
+  rigs.add("SlowCore", "ClockChip", rated + "\nsupplies: { vddcore: 1100 }");
+  rigs.add("NoRatingFor", "ClockChip", rated + "\nsupplies: { vddcore: 900 }");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  auto expectError = [&](const std::string &name, const std::string &text) {
+    std::string error;
+    auto ops = operations(resolver, name, error);
+    EXPECT_TRUE(ops.empty()) << name;
+    EXPECT_NE(error.find(text), std::string::npos) << name << ": " << error;
+  };
+  // The ATmega328P's speed grades: 10 MHz up to 4.5 V, 20 MHz above.
+  expectError("ProMini16",
+              "ProMini16: Clkpr is 16 MHz, above its max of 10 MHz at vdd 3.3 V");
+  auto slow = evaluate(resolver, "ProMini8");
+  EXPECT_TRUE(slow.ok) << slow.error;
+  EXPECT_EQ(slow.coreHz, 8000000);
+  EXPECT_EQ(evaluate(resolver, "ArduinoUno").coreHz, 16000000); // 5 V
+  expectError("LowUno", "LowUno: vdd is 1.5 V, outside the 1.8 V to 5.5 V the "
+                        "chip runs from (supplyLimits)");
+
+  // STM32F4 wait states follow VDD (RM0090 table 10): 6 at 2.5 V, and at
+  // 1.9 V the flash runs at most 160 MHz.
+  std::string error;
+  auto disco = operations(resolver, "Disco2v5", error);
+  EXPECT_TRUE(contains(disco, M(0x40023C00, 0x70F, 0x706))) << error;
+  EXPECT_TRUE(contains(operations(resolver, "STM32F4Discovery", error),
+                       M(0x40023C00, 0x70F, 0x705)))
+      << error; // the board's 3.0 V
+  expectError("Disco1v9", "Hclk runs at 168 MHz, faster than setWaitStates "
+                          "allows (up to 160 MHz at vdd 1.9 V)");
+  // Only the F7's 2.7 to 3.6 V table is described so far.
+  expectError("F7at2v5", "setWaitStates for Hclk has nothing for vdd 2.5 V "
+                         "(it covers 2.7 V to 3.6 V)");
+
+  // Any rail, by name.
+  expectError("NoCoreRail", "Sysclk depends on the vddcore supply, but the "
+                            "hardware gives none: supplies: { vddcore: <mV> }");
+  expectError("SlowCore", "Sysclk is 32 MHz, above its max of 16 MHz at "
+                          "vddcore 1.1 V");
+  expectError("NoRatingFor", "Sysclk has nothing for vddcore 0.9 V (it covers "
+                             "1 V to 1.2 V)");
 }
