@@ -207,7 +207,8 @@ void DomainResolver::lowerEventDomains() {
   };
 
   for (const auto &decl : eventDomains) {
-    const char *file = decl->getFilename().c_str();
+    const std::string filename = decl->getFilename();
+    const char *file = filename.c_str();
     int line = decl->getLine();
 
     if (templateDom) {
