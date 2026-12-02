@@ -49,6 +49,10 @@ struct ClockNode {
   // It has no clock only because a crystalInput feeding it has no frequency:
   // the hardware is a device, and its board gives the crystal.
   bool needsBoard = false;
+  // A crystalInput the board fits only on a condition, from fitted: "SB17
+  // closed": the condition. Every clock that comes through it carries a
+  // warning naming it.
+  std::string condition;
   // A PLL's phase-detector input, after refDivider (rounded).
   std::optional<int64_t> referenceHz;
   // What its settings chose: a mux's input, and the factors it used
@@ -70,9 +74,17 @@ struct ClockTreeResult {
   std::optional<int64_t> coreHz;
   // The core has no clock only because no board gives the crystal.
   bool needsBoard = false;
+  // What the build should say but not stop for: the core clock comes
+  // through a crystal fitted only on a condition.
+  std::vector<std::string> warnings;
 
   const ClockNode *node(const std::string &name) const;
   std::optional<int64_t> hz(const std::string &name) const;
+  // The nodes a node's clock comes through, itself first and its source
+  // last, following the input each mux selects. Empty for an unknown name.
+  std::vector<const ClockNode *> path(const std::string &name) const;
+  // A warning for each conditionally fitted crystal on that path.
+  std::vector<std::string> conditions(const std::string &name) const;
 };
 
 // True when the hardware has a clockTree.
@@ -95,8 +107,24 @@ struct CoreClock {
   std::string node;  // the coreClock node, "" when `clock` gave it
   std::string error; // why there is none, or why `clock` is wrong
   bool needsBoard = false; // a device whose board gives its crystal
+  std::vector<std::string> warnings; // ClockTreeResult::warnings
 };
 CoreClock coreClock(const ResolvedHardware &hw);
+
+// A peripheral's clock: the node its `clock` names, checked against the
+// peripheral's clockNeeds (clockNeed { min: max: frequency: tolerance: }).
+// Check it for each peripheral the program or a board role (the console, an
+// I2C port) uses; the needs of unused peripherals don't apply.
+struct PeripheralClock {
+  bool ok = false;
+  std::string error; // "<hardware>: <peripheral> ..." when !ok
+  std::string node;  // Pclk1
+  int64_t hz = 0;
+  std::vector<std::string> warnings; // conditionally fitted crystals
+};
+PeripheralClock peripheralClock(const ResolvedHardware &hw,
+                                const ClockTreeResult &tree,
+                                const std::string &peripheral);
 
 // One operation of starting the clocks.
 struct ClockOperation {

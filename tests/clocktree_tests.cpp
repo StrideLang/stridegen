@@ -722,3 +722,166 @@ TEST(ClockTree, SupplyVoltageLimitsTheClocks) {
   expectError("NoRatingFor", "Sysclk has nothing for vddcore 0.9 V (it covers "
                              "1 V to 1.2 V)");
 }
+
+namespace {
+
+// A made-up chip whose peripherals need things from their clocks: USB 48
+// MHz within 2500 ppm from the PLL, an I2C block that takes 2 to 4 MHz.
+const char *kNeedChip = R"(
+import ClockTree
+import Peripheral
+device NeedChip {
+    overlays: CortexM4
+    coreClock: Sysclk
+    clockTree: [
+        oscillator Rc { frequency: 8000000 },
+        crystalInput Xt { },
+        pll Pll { input: Xt multiplier: clockField { min: 2 max: 15 } },
+        mux Sysclk { inputs: [Rc, Xt, Pll] },
+        divider Bus { input: Sysclk divide: clockField { values: [1, 2, 4] } }
+    ]
+    clockSettings: [
+        clockSetting Pll { multiplier: 6 },
+        clockSetting Sysclk { select: Rc },
+        clockSetting Bus { divide: 1 }
+    ]
+    peripherals: [
+        usb Usb @ 0x3000 { ip: "made.usb.v1" clock: Pll clockNeeds: [clockNeed { frequency: 48000000 tolerance: 2500 why: "USB full speed" }] },
+        i2c I2c @ 0x3100 { ip: "made.i2c.v1" clock: Bus clockNeeds: [clockNeed { min: 2000000 max: 4000000 }] },
+        uart Uart @ 0x3200 { ip: "made.uart.v1" }
+    ]
+}
+)";
+
+PeripheralClock clockOf(const HardwareResolver &resolver,
+                        const std::string &board,
+                        const std::string &peripheral) {
+  std::string error;
+  auto hw = resolver.resolve("", board, &error);
+  if (!hw) {
+    PeripheralClock none;
+    none.error = error;
+    return none;
+  }
+  return peripheralClock(*hw, evaluateClockTree(*hw), peripheral);
+}
+
+bool mentions(const std::vector<std::string> &lines, const std::string &text) {
+  return std::any_of(lines.begin(), lines.end(), [&](const std::string &l) {
+    return l.find(text) != std::string::npos;
+  });
+}
+
+} // namespace
+
+// What a board says about its crystal: off means nothing is there; a string
+// is the condition for it to be connected, and every clock that comes
+// through it warns with that condition.
+TEST(ClockTree, BoardsSayWhetherACrystalIsFitted) {
+  Rigs rigs;
+  rigs.file("NeedChip", kNeedChip);
+  rigs.add("Jumpered", "NeedChip", R"(
+    clockTree: [crystalInput Xt { frequency: 8000000 fitted: "J3 is closed" }])");
+  rigs.add("JumperedCore", "Jumpered", R"(
+    clockSettings: [clockSetting Sysclk { select: Pll }])");
+  rigs.add("NoCrystal", "NeedChip", R"(
+    clockTree: [crystalInput Xt { frequency: 8000000 fitted: off }]
+    clockSettings: [clockSetting Sysclk { select: Pll }])");
+  rigs.add("CrystalOnG0", "NucleoG0B1RE", R"(
+    clockSettings: [
+        clockSetting PllSource { select: Hse },
+        clockSetting MainPll { multiplier: 16 }
+    ])");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  // The core runs from Rc: nothing to warn about, until a peripheral uses
+  // the crystal.
+  auto jumpered = evaluate(resolver, "Jumpered");
+  ASSERT_TRUE(jumpered.ok) << jumpered.error;
+  EXPECT_TRUE(jumpered.warnings.empty());
+  EXPECT_EQ(jumpered.node("Xt")->condition, "J3 is closed");
+  auto usb = clockOf(resolver, "Jumpered", "Usb");
+  ASSERT_TRUE(usb.ok) << usb.error;
+  EXPECT_TRUE(mentions(usb.warnings, "Xt is used, and this board has it only "
+                                     "when J3 is closed"));
+
+  auto core = evaluate(resolver, "JumperedCore");
+  ASSERT_TRUE(core.ok) << core.error;
+  EXPECT_EQ(core.coreHz, 48000000);
+  EXPECT_TRUE(mentions(core.warnings, "JumperedCore: Xt is used"));
+
+  auto none = evaluate(resolver, "NoCrystal");
+  EXPECT_FALSE(none.ok);
+  EXPECT_NE(none.error.find("Sysclk has no clock: Xt is not fitted on this "
+                            "board (Xt { fitted: off })"),
+            std::string::npos)
+      << none.error;
+
+  // NUCLEO-G0B1RE: the ST-LINK's MCO reaches HSE only through solder
+  // bridges (UM2324 6.7.2). As shipped the clocks don't use it.
+  EXPECT_TRUE(evaluate(resolver, "NucleoG0B1RE").warnings.empty());
+  auto g0 = evaluate(resolver, "CrystalOnG0");
+  ASSERT_TRUE(g0.ok) << g0.error;
+  EXPECT_TRUE(mentions(g0.warnings, "SB17 is closed"));
+  std::string error;
+  auto hw = resolver.resolve("", "CrystalOnG0", &error);
+  ASSERT_TRUE(hw.has_value()) << error;
+  EXPECT_TRUE(mentions(coreClock(*hw).warnings, "SB17 is closed"));
+}
+
+// A peripheral's clockNeeds hold for the node its clock names, so a
+// peripheral that can't work at the clocks a project chose is an error that
+// names it.
+TEST(ClockTree, PeripheralsGetTheClocksTheyNeed) {
+  Rigs rigs;
+  rigs.file("NeedChip", kNeedChip);
+  auto board = [&](const std::string &name, int64_t crystal,
+                   const std::string &more = "") {
+    rigs.add(name, "NeedChip",
+             "clockTree: [crystalInput Xt { frequency: " +
+                 std::to_string(crystal) + " }]\n" + more);
+  };
+  board("Exact", 8000000, "clockSettings: [clockSetting Bus { divide: 4 }]");
+  board("Close", 8001000);  // 48.006 MHz: 125 ppm off
+  board("Far", 8100000);    // 48.6 MHz: 12500 ppm off
+  board("SlowBus", 8000000, "clockSettings: [clockSetting Bus { divide: 4 }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  auto usb = clockOf(resolver, "Exact", "Usb");
+  ASSERT_TRUE(usb.ok) << usb.error;
+  EXPECT_EQ(usb.node, "Pll");
+  EXPECT_EQ(usb.hz, 48000000);
+  EXPECT_TRUE(usb.warnings.empty());
+  EXPECT_TRUE(clockOf(resolver, "Close", "Usb").ok);
+
+  auto expectError = [&](const std::string &name, const std::string &p,
+                         const std::string &text) {
+    auto result = clockOf(resolver, name, p);
+    EXPECT_FALSE(result.ok) << name << " " << p;
+    EXPECT_NE(result.error.find(text), std::string::npos)
+        << name << ": " << result.error;
+  };
+  expectError("Far", "Usb", "Far: Usb's clock Pll is 48600 kHz, but it needs "
+                            "48 MHz within 2500 ppm (USB full speed)");
+  // Bus is Rc / 1 = 8 MHz; the block takes 2 to 4 MHz.
+  expectError("Close", "I2c", "I2c's clock Bus is 8 MHz, above the 4 MHz it "
+                              "can take (clockNeeds)");
+  EXPECT_TRUE(clockOf(resolver, "SlowBus", "I2c").ok);
+  expectError("Exact", "Uart", "Uart names no clock");
+  expectError("Exact", "Spi9", "Spi9 is not a peripheral of the device");
+
+  // STM32F4 I2C (stm32.i2c.v1) runs from 2 to 50 MHz (RM0090 I2C_CR2.FREQ).
+  rigs.add("SlowApb", "STM32F4Discovery", R"(
+    clockSettings: [
+        clockSetting Sysclk { select: Hsi },
+        clockSetting Hclk { divide: 2 },
+        clockSetting Pclk1 { divide: 8 }
+    ])");
+  auto i2c = clockOf(resolver, "STM32F4Discovery", "I2C1");
+  ASSERT_TRUE(i2c.ok) << i2c.error;
+  EXPECT_EQ(i2c.hz, 42000000);
+  expectError("SlowApb", "I2C1", "I2C1's clock Pclk1 is 1 MHz, below the 2 MHz "
+                                 "it needs (RM0090 I2C_CR2.FREQ: 2 to 50 MHz)");
+}

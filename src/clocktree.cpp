@@ -25,6 +25,7 @@
 #include "stride/utils/astquery.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <numeric>
@@ -656,6 +657,18 @@ private:
       }
       out = Rate::of(*f);
     } else if (node.kind == "crystalInput") {
+      // fitted: off says the board has no crystal there; a string says
+      // what it takes to connect one (a solder bridge).
+      const ASTNode fitted = decl->getPropertyValue("fitted");
+      if (switchOf(fitted) == false) {
+        node.why = node.name + " is not fitted on this board (" + node.name +
+                   " { fitted: off })";
+        return true;
+      }
+      if (fitted && fitted->getNodeType() == AST::String) {
+        node.condition =
+            std::static_pointer_cast<ValueNode>(fitted)->getStringValue();
+      }
       auto f = intOf(decl->getPropertyValue("frequency"));
       if (f && *f > 0) {
         out = Rate::of(*f);
@@ -742,6 +755,9 @@ private:
                   "clock in Hz, so choose factors that divide evenly");
     }
     m_result.coreHz = rate->num;
+    for (const auto &condition : m_result.conditions(node.name)) {
+      m_result.warnings.push_back(m_hw.name() + ": " + condition);
+    }
     return true;
   }
 
@@ -1365,6 +1381,107 @@ std::optional<int64_t> ClockTreeResult::hz(const std::string &name) const {
   return n ? n->hz : std::nullopt;
 }
 
+std::vector<const ClockNode *>
+ClockTreeResult::path(const std::string &name) const {
+  std::vector<const ClockNode *> out;
+  std::set<std::string> seen;
+  for (const ClockNode *n = node(name); n && seen.insert(n->name).second;) {
+    out.push_back(n);
+    const std::string next = n->kind == "mux" ? n->selected
+                             : n->inputs.empty() ? std::string()
+                                                 : n->inputs[0];
+    n = next.empty() ? nullptr : node(next);
+  }
+  return out;
+}
+
+std::vector<std::string>
+ClockTreeResult::conditions(const std::string &name) const {
+  std::vector<std::string> out;
+  for (const ClockNode *n : path(name)) {
+    if (!n->condition.empty()) {
+      out.push_back(n->name + " is used, and this board has it only when " +
+                    n->condition + " (" + n->name + " { fitted: })");
+    }
+  }
+  return out;
+}
+
+PeripheralClock peripheralClock(const ResolvedHardware &hw,
+                                const ClockTreeResult &tree,
+                                const std::string &peripheral) {
+  PeripheralClock out;
+  auto fail = [&](const std::string &message) {
+    out.error = hw.name() + ": " + message;
+    return out;
+  };
+  if (!tree.ok) {
+    out.error = tree.error;
+    return out;
+  }
+  const auto p = hw.peripheral(peripheral);
+  if (!p) {
+    return fail(peripheral + " is not a peripheral of the device");
+  }
+  if (p->clock.empty()) {
+    return fail(peripheral + " names no clock: its device must give the "
+                             "clockTree node that clocks it (clock: Pclk1)");
+  }
+  const ClockNode *n = tree.node(p->clock);
+  if (!n) {
+    return fail(peripheral + "'s clock " + p->clock +
+                " is not a node of clockTree");
+  }
+  if (!n->hz) {
+    return fail(peripheral + "'s clock " + n->name + " has no clock: " +
+                n->why);
+  }
+  out.node = n->name;
+  out.hz = *n->hz;
+  const ASTNode needs =
+      p->declaration ? p->declaration->getPropertyValue("clockNeeds") : nullptr;
+  for (const auto &item : listItems(needs)) {
+    auto need = asDeclaration(item);
+    if (!need || need->getEntityType() != "clockNeed") {
+      return fail(peripheral +
+                  "'s clockNeeds holds something that is not a clockNeed");
+    }
+    const auto min = intOf(need->getPropertyValue("min"));
+    const auto max = intOf(need->getPropertyValue("max"));
+    const auto frequency = intOf(need->getPropertyValue("frequency"));
+    const int64_t ppm = intOf(need->getPropertyValue("tolerance")).value_or(0);
+    if (!min && !max && !frequency) {
+      return fail(peripheral +
+                  "'s clockNeed gives none of min:, max: or frequency:");
+    }
+    const std::string why = ASTQuery::valueText(need->getPropertyValue("why"));
+    const std::string source = " (" + (why.empty() ? "clockNeeds" : why) + ")";
+    const std::string what =
+        peripheral + "'s clock " + n->name + " is " + hz(out.hz);
+    if (max && out.hz > *max) {
+      return fail(what + ", above the " + hz(*max) + " it can take" + source);
+    }
+    if (min && out.hz < *min) {
+      return fail(what + ", below the " + hz(*min) + " it needs" + source);
+    }
+    if (frequency && *frequency > 0) {
+      const double off = std::abs(double(out.hz) - double(*frequency)) /
+                         double(*frequency) * 1e6;
+      if (off > double(ppm) || (ppm == 0 && !n->exact)) {
+        return fail(what + ", but it needs " + hz(*frequency) +
+                    (ppm ? " within " + std::to_string(ppm) + " ppm"
+                         : std::string(" exactly")) +
+                    source);
+      }
+    }
+  }
+  for (const auto &condition : tree.conditions(n->name)) {
+    out.warnings.push_back(hw.name() + ": " + condition);
+  }
+  out.ok = true;
+  return out;
+}
+
 bool hasClockTree(const ResolvedHardware &hw) {
   return !listItems(hw.property("clockTree")).empty();
 }
@@ -1403,6 +1520,7 @@ CoreClock coreClock(const ResolvedHardware &hw) {
     return core;
   }
   core.node = tree.coreClock;
+  core.warnings = tree.warnings;
   if (declared && *declared != *tree.coreHz) {
     core.error = hw.name() + ": clock is " + hz(*declared) +
                  " but its clockTree makes " + tree.coreClock + " " +
