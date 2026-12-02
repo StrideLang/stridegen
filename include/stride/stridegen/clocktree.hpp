@@ -36,7 +36,8 @@ namespace strd {
 // what evaluating it gave.
 struct ClockNode {
   std::string name; // Sysclk
-  std::string kind; // oscillator, crystalInput, pll, divider, mux
+  std::string kind; // oscillator, crystalInput, externalClock, pll, divider,
+                    // mux
   std::vector<std::string> inputs;
   // Frequencies are exact fractions inside the evaluator (400 MHz / 7 is a
   // real clock); hz is rounded to the nearest Hz, and exact says whether it
@@ -53,6 +54,10 @@ struct ClockNode {
   // closed": the condition. Every clock that comes through it carries a
   // warning naming it.
   std::string condition;
+  // How far from its frequency it may be, in ppm: a source's `accuracy`,
+  // carried unchanged through PLLs, dividers and the input a mux selects.
+  // Nothing when its source doesn't say.
+  std::optional<int64_t> accuracyPpm;
   // A PLL's phase-detector input, after refDivider (rounded).
   std::optional<int64_t> referenceHz;
   // What its settings chose: a mux's input, and the factors it used
@@ -120,7 +125,9 @@ struct PeripheralClock {
   std::string error; // "<hardware>: <peripheral> ..." when !ok
   std::string node;  // Pclk1
   int64_t hz = 0;
-  std::vector<std::string> warnings; // conditionally fitted crystals
+  // Conditionally fitted crystals on its path, and a frequency need whose
+  // tolerance can't be checked because the source's accuracy is unknown.
+  std::vector<std::string> warnings;
 };
 PeripheralClock peripheralClock(const ResolvedHardware &hw,
                                 const ClockTreeResult &tree,

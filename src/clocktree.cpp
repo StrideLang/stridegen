@@ -212,6 +212,7 @@ const std::map<std::string, std::set<std::string>> &settingKeys() {
   static const std::map<std::string, std::set<std::string>> keys = {
       {"oscillator", {"enable"}},
       {"crystalInput", {"enable"}},
+      {"externalClock", {"enable"}},
       {"mux", {"enable", "select"}},
       {"divider", {"enable", "divide"}},
       {"pll", {"enable", "refDivider", "multiplier"}},
@@ -332,8 +333,8 @@ private:
       node.declaration = decl;
       if (!settingKeys().count(node.kind)) {
         return fail("clockTree node " + node.name + " is a '" + node.kind +
-                    "'; a node is an oscillator, crystalInput, pll, divider "
-                    "or mux");
+                    "'; a node is an oscillator, crystalInput, externalClock, "
+                    "pll, divider or mux");
       }
       if (node.kind == "mux") {
         node.inputs = nameList(decl->getPropertyValue("inputs"));
@@ -613,6 +614,17 @@ private:
     if (!compute(index)) {
       return false;
     }
+    if (node.kind == "oscillator" || node.kind == "crystalInput" ||
+        node.kind == "externalClock") {
+      node.accuracyPpm = intOf(node.declaration->getPropertyValue("accuracy"));
+    } else {
+      const std::string from = node.kind == "mux"       ? node.selected
+                               : node.inputs.empty() ? std::string()
+                                                     : node.inputs[0];
+      if (!from.empty()) {
+        node.accuracyPpm = m_result.nodes[m_index.at(from)].accuracyPpm;
+      }
+    }
     if (const auto &rate = m_rates[index]) {
       if (!range(node.declaration, *rate, node.name) || !rated(node, *rate)) {
         return false;
@@ -656,9 +668,9 @@ private:
         return fail(node.name + " needs its frequency in Hz");
       }
       out = Rate::of(*f);
-    } else if (node.kind == "crystalInput") {
-      // fitted: off says the board has no crystal there; a string says
-      // what it takes to connect one (a solder bridge).
+    } else if (node.kind == "crystalInput" || node.kind == "externalClock") {
+      // fitted: off says the board has nothing there; a string says what it
+      // takes to connect it (a solder bridge).
       const ASTNode fitted = decl->getPropertyValue("fitted");
       if (switchOf(fitted) == false) {
         node.why = node.name + " is not fitted on this board (" + node.name +
@@ -674,7 +686,7 @@ private:
         out = Rate::of(*f);
       } else {
         node.why = node.name + " has no frequency: the board gives it with "
-                               "clockTree: [crystalInput " +
+                               "clockTree: [" + node.kind + " " +
                    node.name + " { frequency: <Hz> }]";
         node.needsBoard = true;
       }
@@ -1107,7 +1119,7 @@ private:
     }
     const std::string &type = step->getEntityType();
     if (type == "startClock") {
-      const ClockNode *n = node(step, "node", {"oscillator", "crystalInput"});
+      const ClockNode *n = node(step, "node", {"oscillator", "crystalInput", "externalClock"});
       if (!n) {
         return false;
       }
@@ -1225,7 +1237,7 @@ private:
     }
     if (type == "setWaitStates") {
       const ClockNode *n = node(step, "clock",
-                                {"oscillator", "crystalInput", "pll",
+                                {"oscillator", "crystalInput", "externalClock", "pll",
                                  "divider", "mux"});
       if (!n) {
         return false;
@@ -1304,7 +1316,7 @@ private:
       const std::string name =
           ASTQuery::valueText(step->getPropertyValue("name"));
       const ClockNode *n = node(step, "node",
-                                {"oscillator", "crystalInput", "pll",
+                                {"oscillator", "crystalInput", "externalClock", "pll",
                                  "divider", "mux"});
       if (!n) {
         return false;
@@ -1338,7 +1350,7 @@ private:
     }
     if (type == "whenFaster") {
       const ClockNode *n = node(step, "clock",
-                                {"oscillator", "crystalInput", "pll",
+                                {"oscillator", "crystalInput", "externalClock", "pll",
                                  "divider", "mux"});
       auto above = intOf(step->getPropertyValue("above"));
       if (!n || !above) {
@@ -1465,13 +1477,26 @@ PeripheralClock peripheralClock(const ResolvedHardware &hw,
       return fail(what + ", below the " + hz(*min) + " it needs" + source);
     }
     if (frequency && *frequency > 0) {
+      // The worst case: the error of the frequency the settings make, plus
+      // how far the source itself may drift.
       const double off = std::abs(double(out.hz) - double(*frequency)) /
-                         double(*frequency) * 1e6;
+                             double(*frequency) * 1e6 +
+                         double(n->accuracyPpm.value_or(0));
+      const std::string accuracy =
+          n->accuracyPpm
+              ? " +/- " + std::to_string(*n->accuracyPpm) + " ppm"
+              : std::string();
       if (off > double(ppm) || (ppm == 0 && !n->exact)) {
-        return fail(what + ", but it needs " + hz(*frequency) +
+        return fail(what + accuracy + ", but it needs " + hz(*frequency) +
                     (ppm ? " within " + std::to_string(ppm) + " ppm"
                          : std::string(" exactly")) +
                     source);
+      }
+      if (ppm > 0 && !n->accuracyPpm) {
+        out.warnings.push_back(
+            hw.name() + ": " + peripheral + " needs " + hz(*frequency) +
+            " within " + std::to_string(ppm) + " ppm, but how accurate " +
+            n->name + " is isn't known: give its source an accuracy: in ppm");
       }
     }
   }

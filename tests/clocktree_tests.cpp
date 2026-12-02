@@ -734,13 +734,16 @@ device NeedChip {
     overlays: CortexM4
     coreClock: Sysclk
     clockTree: [
-        oscillator Rc { frequency: 8000000 },
+        oscillator Rc { frequency: 8000000 accuracy: 10000 },
         crystalInput Xt { },
-        pll Pll { input: Xt multiplier: clockField { min: 2 max: 15 } },
-        mux Sysclk { inputs: [Rc, Xt, Pll] },
+        externalClock Ext { min: 1000000 max: 50000000 },
+        mux PllSource { inputs: [Rc, Xt] },
+        pll Pll { input: PllSource multiplier: clockField { min: 2 max: 15 } },
+        mux Sysclk { inputs: [Rc, Xt, Pll, Ext] },
         divider Bus { input: Sysclk divide: clockField { values: [1, 2, 4] } }
     ]
     clockSettings: [
+        clockSetting PllSource { select: Xt },
         clockSetting Pll { multiplier: 6 },
         clockSetting Sysclk { select: Rc },
         clockSetting Bus { divide: 1 }
@@ -840,7 +843,7 @@ TEST(ClockTree, PeripheralsGetTheClocksTheyNeed) {
                    const std::string &more = "") {
     rigs.add(name, "NeedChip",
              "clockTree: [crystalInput Xt { frequency: " +
-                 std::to_string(crystal) + " }]\n" + more);
+                 std::to_string(crystal) + " accuracy: 30 }]\n" + more);
   };
   board("Exact", 8000000, "clockSettings: [clockSetting Bus { divide: 4 }]");
   board("Close", 8001000);  // 48.006 MHz: 125 ppm off
@@ -863,8 +866,9 @@ TEST(ClockTree, PeripheralsGetTheClocksTheyNeed) {
     EXPECT_NE(result.error.find(text), std::string::npos)
         << name << ": " << result.error;
   };
-  expectError("Far", "Usb", "Far: Usb's clock Pll is 48600 kHz, but it needs "
-                            "48 MHz within 2500 ppm (USB full speed)");
+  expectError("Far", "Usb", "Far: Usb's clock Pll is 48600 kHz +/- 30 ppm, "
+                            "but it needs 48 MHz within 2500 ppm (USB full "
+                            "speed)");
   // Bus is Rc / 1 = 8 MHz; the block takes 2 to 4 MHz.
   expectError("Close", "I2c", "I2c's clock Bus is 8 MHz, above the 4 MHz it "
                               "can take (clockNeeds)");
@@ -885,3 +889,61 @@ TEST(ClockTree, PeripheralsGetTheClocksTheyNeed) {
   expectError("SlowApb", "I2C1", "I2C1's clock Pclk1 is 1 MHz, below the 2 MHz "
                                  "it needs (RM0090 I2C_CR2.FREQ: 2 to 50 MHz)");
 }
+
+// How accurate a clock is comes from its source: a board's crystal or the
+// chip's RC oscillator, carried through the PLL and the muxes. A frequency
+// need counts it, so USB from an RC oscillator is caught, and a need that
+// can't be checked because nobody gave the source's accuracy warns.
+TEST(ClockTree, AccuracyComesFromTheSource) {
+  Rigs rigs;
+  rigs.file("NeedChip", kNeedChip);
+  rigs.add("Crystal", "NeedChip",
+           "clockTree: [crystalInput Xt { frequency: 8000000 accuracy: 30 }]");
+  rigs.add("FromRc", "Crystal",
+           "clockSettings: [clockSetting PllSource { select: Rc }]");
+  rigs.add("Unknown", "NeedChip",
+           "clockTree: [crystalInput Xt { frequency: 8000000 }]");
+  rigs.add("FromPin", "NeedChip", R"(
+    clockTree: [externalClock Ext { frequency: 24576000 accuracy: 50 }]
+    clockSettings: [clockSetting Sysclk { select: Ext }])");
+  rigs.add("NoPin", "NeedChip",
+           "clockSettings: [clockSetting Sysclk { select: Ext }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  auto crystal = evaluate(resolver, "Crystal");
+  ASSERT_TRUE(crystal.ok) << crystal.error;
+  EXPECT_EQ(crystal.node("Xt")->accuracyPpm, 30);
+  EXPECT_EQ(crystal.node("Pll")->accuracyPpm, 30); // through the mux and PLL
+  EXPECT_EQ(crystal.node("Bus")->accuracyPpm, 10000); // Sysclk selects Rc
+  auto usb = clockOf(resolver, "Crystal", "Usb");
+  EXPECT_TRUE(usb.ok) << usb.error;
+  EXPECT_TRUE(usb.warnings.empty());
+
+  auto rc = clockOf(resolver, "FromRc", "Usb");
+  EXPECT_FALSE(rc.ok);
+  EXPECT_NE(rc.error.find("Usb's clock Pll is 48 MHz +/- 10000 ppm, but it "
+                          "needs 48 MHz within 2500 ppm"),
+            std::string::npos)
+      << rc.error;
+
+  auto unknown = clockOf(resolver, "Unknown", "Usb");
+  ASSERT_TRUE(unknown.ok) << unknown.error;
+  EXPECT_TRUE(mentions(unknown.warnings,
+                       "how accurate Pll is isn't known: give its source an "
+                       "accuracy: in ppm"));
+
+  // A clock a board drives on a pin, given like a crystal.
+  auto pin = evaluate(resolver, "FromPin");
+  ASSERT_TRUE(pin.ok) << pin.error;
+  EXPECT_EQ(pin.coreHz, 24576000);
+  EXPECT_EQ(pin.node("Sysclk")->accuracyPpm, 50);
+  auto noPin = evaluate(resolver, "NoPin");
+  EXPECT_FALSE(noPin.ok);
+  EXPECT_TRUE(noPin.needsBoard);
+  EXPECT_NE(noPin.error.find("clockTree: [externalClock Ext { frequency: "
+                             "<Hz> }]"),
+            std::string::npos)
+      << noPin.error;
+}
+
