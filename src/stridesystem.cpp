@@ -830,8 +830,6 @@ StrideSystem::loadImportTree(const std::string &importName,
         }
       }
 
-      const std::string effectiveRootNs =
-          importAs.empty() ? comp.namespaceName : importAs;
       bool loadedAny = false;
       for (const auto &filePath : candidateFiles) {
         std::error_code ec;
@@ -846,6 +844,49 @@ StrideSystem::loadImportTree(const std::string &importName,
                              filePath.generic_string());
           continue;
         }
+        // Resolve @with(...) feature conditionals inside component files using
+        // features declared in this file intersected with m_featureConfig.
+        {
+          std::set<std::string> declaredInFile;
+          for (const auto &c : tree->getChildren()) {
+            if (c && c->getNodeType() == AST::Declaration) {
+              auto d = std::static_pointer_cast<DeclarationNode>(c);
+              if (d->getEntityType() == "feature" ||
+                  d->getEntityType() == "featureGroup") {
+                declaredInFile.insert(d->getName());
+              }
+            }
+          }
+          if (!declaredInFile.empty()) {
+            FeatureConfig localCfg;
+            localCfg.useDefaultFeatures = m_featureConfig.useDefaultFeatures;
+            for (const auto &f : m_featureConfig.enabledFeatures) {
+              std::string base = f;
+              if (auto sep = base.find("::"); sep != std::string::npos) {
+                base = base.substr(0, sep);
+              }
+              if (declaredInFile.count(base)) {
+                localCfg.enabledFeatures.insert(f);
+              }
+            }
+            for (const auto &f : m_featureConfig.disabledFeatures) {
+              std::string base = f;
+              if (auto sep = base.find("::"); sep != std::string::npos) {
+                base = base.substr(0, sep);
+              }
+              if (declaredInFile.count(base)) {
+                localCfg.disabledFeatures.insert(f);
+              }
+            }
+            for (const auto &[g, v] : m_featureConfig.exclusiveChoices) {
+              if (declaredInFile.count(g)) {
+                localCfg.exclusiveChoices[g] = v;
+              }
+            }
+            FeatureResolver localFeat(tree, localCfg);
+            localFeat.process();
+          }
+        }
         loadedAny = true;
         auto pkgNodes = ASTQuery::getPackageNodes(tree);
         if (!pkgNodes.empty()) {
@@ -859,16 +900,38 @@ StrideSystem::loadImportTree(const std::string &importName,
             return {};
           }
         }
+        std::vector<std::string> fileImportAliases;
+        for (const auto &child : tree->getChildren()) {
+          if (!child || child->getNodeType() != AST::Import) {
+            continue;
+          }
+          auto subImp = std::static_pointer_cast<ImportNode>(child);
+          const std::string subPath = ASTQuery::getImportPath(subImp);
+          const std::string subAlias = subImp->importAlias();
+          if (!subAlias.empty() && !subPath.empty()) {
+            fileImportAliases.push_back(subAlias + "=" + subPath);
+          }
+          if (!subPath.empty() && subPath != importName) {
+            loadImportTree(subPath, subAlias, frameworkName);
+          }
+        }
         for (const auto &child : tree->getChildren()) {
           if (!child || (child->getNodeType() != AST::Declaration &&
                          child->getNodeType() != AST::ArrayDeclaration)) {
             continue;
           }
-          // Force component declarations into their namespace (never root).
+          for (const auto &entry : fileImportAliases) {
+            child->appendToPropertyValue(
+                "_imports",
+                std::make_shared<ValueNode>(entry, __FILE__, __LINE__));
+          }
+          // Force component declarations into their canonical component
+          // namespace (never root); `import ... as Alias` is resolved by
+          // ImportNode alias expansion against canonical namespaceTree.
           if (!child->getCompilerProperty("namespaceTree")) {
             child->appendToPropertyValue(
                 "namespaceTree",
-                std::make_shared<ValueNode>(effectiveRootNs, __FILE__,
+                std::make_shared<ValueNode>(comp.namespaceName, __FILE__,
                                             __LINE__));
             if (!pkgNodes.empty()) {
               const auto &segs = pkgNodes[0]->packageSegments();
