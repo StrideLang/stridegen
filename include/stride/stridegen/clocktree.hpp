@@ -37,7 +37,7 @@ namespace strd {
 struct ClockNode {
   std::string name; // Sysclk
   std::string kind; // oscillator, crystalInput, externalClock, pll, divider,
-                    // mux
+                    // multiplier, mux
   std::vector<std::string> inputs;
   // Frequencies are exact fractions inside the evaluator (400 MHz / 7 is a
   // real clock); hz is rounded to the nearest Hz, and exact says whether it
@@ -61,7 +61,8 @@ struct ClockNode {
   // A PLL's phase-detector input, after refDivider (rounded).
   std::optional<int64_t> referenceHz;
   // What its settings chose: a mux's input, and the factors it used
-  // (divide, refDivider, multiplier).
+  // (divide, refDivider, multiplier; a multiplier node's factor, 1 when its
+  // `when` doesn't hold).
   std::string selected;
   std::map<std::string, int64_t> factors;
   std::shared_ptr<DeclarationNode> declaration;
@@ -116,8 +117,11 @@ struct CoreClock {
 };
 CoreClock coreClock(const ResolvedHardware &hw);
 
-// A peripheral's clock: the node its `clock` names, checked against the
-// peripheral's clockNeeds (clockNeed { min: max: frequency: tolerance: }).
+// A peripheral's clock: the node its `kernelClock` names, else its `clock`,
+// checked against the peripheral's clockNeeds (clockNeed { min: max:
+// frequency: tolerance: }). A need that depends on how the peripheral is used
+// (clockNeed { per: "baud" atLeast: 16 }) is checked when `uses` gives that
+// value ({"baud", 115200}), and skipped otherwise.
 // Check it for each peripheral the program or a board role (the console, an
 // I2C port) uses; the needs of unused peripherals don't apply.
 struct PeripheralClock {
@@ -129,9 +133,10 @@ struct PeripheralClock {
   // tolerance can't be checked because the source's accuracy is unknown.
   std::vector<std::string> warnings;
 };
-PeripheralClock peripheralClock(const ResolvedHardware &hw,
-                                const ClockTreeResult &tree,
-                                const std::string &peripheral);
+PeripheralClock
+peripheralClock(const ResolvedHardware &hw, const ClockTreeResult &tree,
+                const std::string &peripheral,
+                const std::map<std::string, int64_t> &uses = {});
 
 // One operation of starting the clocks.
 struct ClockOperation {

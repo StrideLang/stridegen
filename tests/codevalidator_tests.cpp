@@ -679,6 +679,50 @@ TEST(CodeValidator, PioInstructionOverflowEnforcement) {
   std::remove(tempFile.c_str());
 }
 
+// A program reads each clock of the hardware's clock tree as
+// PlatformClocks::<Node>, in Hz: on STM32F4DISCOVERY APB1 runs at 42 MHz
+// and its timers at twice that, since its prescaler is 4.
+TEST(CodeValidator, PlatformClocksConstants) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  const std::string tempFile = "temp_validator_platform_clocks.stride";
+  {
+    std::ofstream out(tempFile);
+    out << R"(use STM32F4 version 1.0 on STM32F4Discovery
+
+signal TimerClock { type: UInt32 default: 0 }
+PlatformClocks::Apb1Timers >> TimerClock;
+)";
+  }
+  ASTNode tree = AST::parseFile(tempFile.c_str());
+  ASSERT_NE(tree, nullptr);
+  ASTFunctions::preprocess(tree);
+  CodeResolver resolver(tree, strideroot);
+  resolver.process();
+  auto value = [&](const std::string &node) -> int64_t {
+    auto decl =
+        ASTQuery::findDeclarationByName(node, {}, tree, {"PlatformClocks"});
+    if (!decl) {
+      return -1;
+    }
+    auto v = decl->getPropertyValue("value");
+    return v && v->getNodeType() == AST::Int
+               ? std::static_pointer_cast<ValueNode>(v)->getIntValue()
+               : -1;
+  };
+  EXPECT_EQ(value("Hclk"), 168000000);
+  EXPECT_EQ(value("Pclk1"), 42000000);
+  EXPECT_EQ(value("Apb1Timers"), 84000000);
+  EXPECT_EQ(value("Apb2Timers"), 168000000);
+  EXPECT_EQ(value("Hse"), 8000000);
+  // Only through its namespace.
+  EXPECT_EQ(ASTQuery::findDeclarationByName("Apb1Timers", {}, tree), nullptr);
+  CodeValidator validator(tree);
+  for (const auto &err : validator.getErrors()) {
+    EXPECT_NE(err.severity, LangError::Error) << err.getErrorText();
+  }
+  std::remove(tempFile.c_str());
+}
+
 // Print and the math library work in each MCU framework's main domains: the
 // resources their modules need are ones those domains provide.
 TEST(CodeValidator, McuMainDomainsProvideSerialAndMath) {

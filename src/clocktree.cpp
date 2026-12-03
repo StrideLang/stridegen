@@ -215,6 +215,7 @@ const std::map<std::string, std::set<std::string>> &settingKeys() {
       {"externalClock", {"enable"}},
       {"mux", {"enable", "select"}},
       {"divider", {"enable", "divide"}},
+      {"multiplier", {"enable"}},
       {"pll", {"enable", "refDivider", "multiplier"}},
   };
   return keys;
@@ -294,6 +295,14 @@ forSupply(const std::vector<ASTNode> &entries,
   return nullptr;
 }
 
+// The node a peripheral's own clock comes from (kernelClock:), "" when it
+// runs from its bus clock.
+std::string kernelClockOf(const Peripheral &p) {
+  return p.declaration ? ASTQuery::valueText(
+                             p.declaration->getPropertyValue("kernelClock"))
+                       : std::string();
+}
+
 class Evaluator {
 public:
   Evaluator(const ResolvedHardware &hw, ClockTreeResult &result)
@@ -334,11 +343,12 @@ private:
       if (!settingKeys().count(node.kind)) {
         return fail("clockTree node " + node.name + " is a '" + node.kind +
                     "'; a node is an oscillator, crystalInput, externalClock, "
-                    "pll, divider or mux");
+                    "pll, divider, multiplier or mux");
       }
       if (node.kind == "mux") {
         node.inputs = nameList(decl->getPropertyValue("inputs"));
-      } else if (node.kind == "pll" || node.kind == "divider") {
+      } else if (node.kind == "pll" || node.kind == "divider" ||
+                 node.kind == "multiplier") {
         node.inputs.push_back(
             ASTQuery::valueText(decl->getPropertyValue("input")));
       }
@@ -525,6 +535,11 @@ private:
         return fail(p.name + "'s clock " + p.clock +
                     " is not a node of clockTree");
       }
+      const std::string kernel = kernelClockOf(p);
+      if (!kernel.empty() && !m_index.count(kernel)) {
+        return fail(p.name + "'s kernelClock " + kernel +
+                    " is not a node of clockTree");
+      }
     }
     return true;
   }
@@ -566,6 +581,34 @@ private:
       return fail(node.name + "'s " + key + " must be positive");
     }
     node.factors[key] = out;
+    return true;
+  }
+
+  // A multiplier's when: { node: Pclk1 notEqual: 1 }: whether that divider's
+  // divide is not that value (the STM32 rule that APB timers run at twice
+  // the bus clock unless the bus is undivided).
+  bool holds(const ClockNode &node, bool &applies) {
+    const ASTNode when = node.declaration->getPropertyValue("when");
+    if (!asDeclaration(when)) {
+      return true;
+    }
+    const std::string name = ASTQuery::valueText(valueOf(when, "node"));
+    auto it = m_index.find(name);
+    if (it == m_index.end() || m_result.nodes[it->second].kind != "divider") {
+      return fail(node.name + "'s when names " +
+                  (name.empty() ? std::string("no node") : name) +
+                  "; it takes a divider: when: { node: <divider> notEqual: 1 }");
+    }
+    if (!evaluate(it->second)) {
+      return false;
+    }
+    const auto &divider = m_result.nodes[it->second];
+    auto by = divider.factors.find("divide");
+    const auto notEqual = intOf(valueOf(when, "notEqual"));
+    if (!notEqual) {
+      return fail(node.name + "'s when needs notEqual: <divide>");
+    }
+    applies = by != divider.factors.end() && by->second != *notEqual;
     return true;
   }
 
@@ -715,6 +758,21 @@ private:
         return false;
       }
       out = in->dividedBy(by);
+    } else if (node.kind == "multiplier") {
+      auto in = input(node, node.inputs[0], failed);
+      if (!in) {
+        return !failed;
+      }
+      auto by = intOf(decl->getPropertyValue("factor"));
+      if (!by || *by <= 0) {
+        return fail(node.name + " needs a positive factor:");
+      }
+      bool applies = true;
+      if (!holds(node, applies)) {
+        return false;
+      }
+      node.factors["factor"] = applies ? *by : 1;
+      out = in->times(applies ? *by : 1);
     } else if (node.kind == "pll") {
       auto in = input(node, node.inputs[0], failed);
       if (!in) {
@@ -872,6 +930,18 @@ private:
     }
   }
 
+  // The muxes a selectInput names: node:, or nodes: for several written
+  // together.
+  static std::vector<std::string>
+  selected(const std::shared_ptr<DeclarationNode> &step) {
+    auto names = nameList(step->getPropertyValue("nodes"));
+    const std::string one = ASTQuery::valueText(step->getPropertyValue("node"));
+    if (!one.empty()) {
+      names.insert(names.begin(), one);
+    }
+    return names;
+  }
+
   void findRoots(const std::vector<ASTNode> &steps) {
     for (const auto &step : steps) {
       auto decl = asDeclaration(step);
@@ -884,7 +954,9 @@ private:
           markUsed(name);
         }
       } else if (type == "selectInput") {
-        markUsed(ASTQuery::valueText(decl->getPropertyValue("node")));
+        for (const auto &name : selected(decl)) {
+          markUsed(name);
+        }
       } else if (type == "whenFaster") {
         findRoots(listItems(decl->getPropertyValue("steps")));
       }
@@ -963,8 +1035,10 @@ private:
           changes.push_back({i, name});
         }
       } else if (type == "selectInput") {
-        written.emplace(target, i);
-        changes.push_back({i, target});
+        for (const auto &name : selected(step)) {
+          written.emplace(name, i);
+          changes.push_back({i, name});
+        }
       } else if (type == "sdkDefine") {
         // A library starts this node and sets it.
         started.emplace(target, i);
@@ -1007,9 +1081,19 @@ private:
     for (size_t i = 0; i < flat.size(); ++i) {
       const auto &step = flat[i];
       const std::string &type = step->getEntityType();
-      const ClockNode *n =
-          m_tree.node(ASTQuery::valueText(step->getPropertyValue("node")));
-      if (n && used(*n) && (type == "selectInput" || type == "configurePll")) {
+      std::vector<const ClockNode *> targets;
+      if (type == "selectInput") {
+        for (const auto &name : selected(step)) {
+          targets.push_back(m_tree.node(name));
+        }
+      } else if (type == "configurePll") {
+        targets.push_back(
+            m_tree.node(ASTQuery::valueText(step->getPropertyValue("node"))));
+      }
+      for (const ClockNode *n : targets) {
+        if (!n || !used(*n)) {
+          continue;
+        }
         std::set<std::string> feeds;
         if (type == "selectInput") {
           path(n->selected, feeds);
@@ -1214,23 +1298,37 @@ private:
       return true;
     }
     if (type == "selectInput") {
-      const ClockNode *n = node(step, "node", {"mux"});
-      if (!n) {
-        return false;
+      const auto names = selected(step);
+      if (names.empty()) {
+        return fail("selectInput needs node: <mux> or nodes: [<mux>, ...]");
       }
-      if (!n->hz) {
-        return true;
-      }
+      // The choices are written together, one write per register, then
+      // each waits for its statusField.
       Pending pending;
-      int64_t code = 0;
-      std::optional<Field> status;
-      if (!selectCode(*n, pending, code, status,
-                      n->name + ": " + n->selected)) {
-        return false;
+      std::vector<std::pair<const ClockNode *, std::pair<int64_t, Field>>>
+          waits;
+      for (const auto &name : names) {
+        const ClockNode *n = m_tree.node(name);
+        if (!n || n->kind != "mux") {
+          return fail("selectInput " + name + ": not a mux of clockTree");
+        }
+        if (!n->hz) {
+          continue;
+        }
+        int64_t code = 0;
+        std::optional<Field> status;
+        if (!selectCode(*n, pending, code, status,
+                        n->name + ": " + n->selected)) {
+          return false;
+        }
+        if (status) {
+          waits.push_back({n, {code, *status}});
+        }
       }
       flush(pending);
-      if (status) {
-        wait(status->address, status->mask(), uint64_t(code) << status->shift,
+      for (const auto &[n, codeAndField] : waits) {
+        const auto &[code, status] = codeAndField;
+        wait(status.address, status.mask(), uint64_t(code) << status.shift,
              n->name + ": wait until it runs from " + n->selected);
       }
       return true;
@@ -1238,7 +1336,7 @@ private:
     if (type == "setWaitStates") {
       const ClockNode *n = node(step, "clock",
                                 {"oscillator", "crystalInput", "externalClock", "pll",
-                                 "divider", "mux"});
+                                 "divider", "multiplier", "mux"});
       if (!n) {
         return false;
       }
@@ -1317,7 +1415,7 @@ private:
           ASTQuery::valueText(step->getPropertyValue("name"));
       const ClockNode *n = node(step, "node",
                                 {"oscillator", "crystalInput", "externalClock", "pll",
-                                 "divider", "mux"});
+                                 "divider", "multiplier", "mux"});
       if (!n) {
         return false;
       }
@@ -1351,7 +1449,7 @@ private:
     if (type == "whenFaster") {
       const ClockNode *n = node(step, "clock",
                                 {"oscillator", "crystalInput", "externalClock", "pll",
-                                 "divider", "mux"});
+                                 "divider", "multiplier", "mux"});
       auto above = intOf(step->getPropertyValue("above"));
       if (!n || !above) {
         return n ? fail("whenFaster needs above: <Hz>") : false;
@@ -1419,9 +1517,10 @@ ClockTreeResult::conditions(const std::string &name) const {
   return out;
 }
 
-PeripheralClock peripheralClock(const ResolvedHardware &hw,
-                                const ClockTreeResult &tree,
-                                const std::string &peripheral) {
+PeripheralClock
+peripheralClock(const ResolvedHardware &hw, const ClockTreeResult &tree,
+                const std::string &peripheral,
+                const std::map<std::string, int64_t> &uses) {
   PeripheralClock out;
   auto fail = [&](const std::string &message) {
     out.error = hw.name() + ": " + message;
@@ -1435,13 +1534,15 @@ PeripheralClock peripheralClock(const ResolvedHardware &hw,
   if (!p) {
     return fail(peripheral + " is not a peripheral of the device");
   }
-  if (p->clock.empty()) {
+  const std::string kernel = kernelClockOf(*p);
+  const std::string clock = kernel.empty() ? p->clock : kernel;
+  if (clock.empty()) {
     return fail(peripheral + " names no clock: its device must give the "
                              "clockTree node that clocks it (clock: Pclk1)");
   }
-  const ClockNode *n = tree.node(p->clock);
+  const ClockNode *n = tree.node(clock);
   if (!n) {
-    return fail(peripheral + "'s clock " + p->clock +
+    return fail(peripheral + "'s clock " + clock +
                 " is not a node of clockTree");
   }
   if (!n->hz) {
@@ -1462,14 +1563,30 @@ PeripheralClock peripheralClock(const ResolvedHardware &hw,
     const auto max = intOf(need->getPropertyValue("max"));
     const auto frequency = intOf(need->getPropertyValue("frequency"));
     const int64_t ppm = intOf(need->getPropertyValue("tolerance")).value_or(0);
-    if (!min && !max && !frequency) {
-      return fail(peripheral +
-                  "'s clockNeed gives none of min:, max: or frequency:");
+    const std::string per = ASTQuery::valueText(need->getPropertyValue("per"));
+    const auto atLeast = intOf(need->getPropertyValue("atLeast"));
+    if (!min && !max && !frequency && per.empty()) {
+      return fail(peripheral + "'s clockNeed gives none of min:, max:, "
+                               "frequency: or per:");
     }
     const std::string why = ASTQuery::valueText(need->getPropertyValue("why"));
     const std::string source = " (" + (why.empty() ? "clockNeeds" : why) + ")";
     const std::string what =
         peripheral + "'s clock " + n->name + " is " + hz(out.hz);
+    if (!per.empty()) {
+      if (!atLeast || *atLeast <= 0) {
+        return fail(peripheral + "'s clockNeed per: " + per +
+                    " needs atLeast: <times>");
+      }
+      auto use = uses.find(per);
+      if (use != uses.end() && out.hz < *atLeast * use->second) {
+        return fail(what + ", below the " + hz(*atLeast * use->second) +
+                    " it needs for " + per + " " +
+                    std::to_string(use->second) + " (" +
+                    std::to_string(*atLeast) + " x " + per + ")" + source);
+      }
+      continue;
+    }
     if (max && out.hz > *max) {
       return fail(what + ", above the " + hz(*max) + " it can take" + source);
     }

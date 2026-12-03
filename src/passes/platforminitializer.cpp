@@ -21,6 +21,7 @@
 #include "stride/utils/featureresolver.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -300,6 +301,43 @@ void PlatformInitializer::declarePlatformConstants() {
       file, line));
   m_ctx.tree->addChild(std::make_shared<DeclarationNode>(name, "constant",
                                                          properties, file, line));
+
+  // Every clock of the tree as PlatformClocks::<Node> in Hz, so a program
+  // takes the clock its peripheral runs from (PlatformClocks::Apb1Timers
+  // for a timer) instead of the core clock.
+  if (!hasClockTree(*hardware)) {
+    return;
+  }
+  const ClockTreeResult tree = evaluateClockTree(*hardware);
+  if (!tree.ok) {
+    return;
+  }
+  for (const auto &node : tree.nodes) {
+    if (!node.hz || *node.hz > int64_t(UINT32_MAX)) {
+      continue;
+    }
+    auto nodeProperties = std::make_shared<ListNode>(file, line);
+    nodeProperties->addChild(std::make_shared<PropertyNode>(
+        "value", std::make_shared<ValueNode>(*node.hz, file, line), file,
+        line));
+    nodeProperties->addChild(std::make_shared<PropertyNode>(
+        "type", std::make_shared<EntityNode>("UInt32", file, line), file,
+        line));
+    nodeProperties->addChild(std::make_shared<PropertyNode>(
+        "meta",
+        std::make_shared<ValueNode>(
+            "The " + node.kind + " " + node.name +
+                " of the hardware's clock tree, in Hz",
+            file, line),
+        file, line));
+    auto decl = std::make_shared<DeclarationNode>(node.name, "constant",
+                                                  nodeProperties, file, line);
+    auto scope = std::make_shared<ListNode>(file, line);
+    scope->addChild(
+        std::make_shared<ValueNode>(std::string("PlatformClocks"), file, line));
+    decl->setCompilerProperty("namespaceTree", scope);
+    m_ctx.tree->addChild(decl);
+  }
 }
 
 void PlatformInitializer::overlayFrameworkDataTypes() {

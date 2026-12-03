@@ -372,7 +372,8 @@ TEST(ClockTree, Stm32SequencesMatchTheOldRuntime) {
 
   // STM32G0: wait states first (2, PRFTEN | ICEN), then the PLL with P and
   // Q off and R on at 2, HSISYS, AHB and APB at 1, SYSCLK from PLLRCLK. The
-  // board's HSE signal may not be wired, and nothing waits for it.
+  // board's HSE signal may not be wired, and nothing waits for it. Then the
+  // peripherals' kernel clocks, all PCLK as at reset, in one RCC_CCIPR write.
   const std::vector<Op> g0 = {
       M(0x40022000, 0x307, 0x302),           W(0x40022000, 0x7, 0x2),
       M(0x40021000, 0x01000000, 0),          W(0x40021000, 0x02000000, 0),
@@ -380,7 +381,8 @@ TEST(ClockTree, Stm32SequencesMatchTheOldRuntime) {
       M(0x40021000, 0, 0x01000000),          W(0x40021000, 0x02000000, 0x02000000),
       M(0x40021000, 0x3800, 0),
       M(0x40021008, 0x7F00, 0),
-      M(0x40021008, 0x7, 0x2),               W(0x40021008, 0x38, 0x10)};
+      M(0x40021008, 0x7, 0x2),               W(0x40021008, 0x38, 0x10),
+      M(0x40021054, 0x3F3F, 0)};
   EXPECT_EQ(operations(resolver, "NucleoG0B1RE", error), g0) << error;
 
   // STM32F7 at 216 MHz: VOS scale 1 (0xC000), N 432 and Q 9, over-drive
@@ -947,3 +949,147 @@ TEST(ClockTree, AccuracyComesFromTheSource) {
       << noPin.error;
 }
 
+// A multiplier node multiplies its input, or passes it through while its
+// when doesn't hold: STM32 APB timers run at twice the bus clock unless its
+// prescaler is 1 (RM0090, RM0385, RM0444).
+TEST(ClockTree, TimerClocksFollowTheBusPrescaler) {
+  Rigs rigs;
+  rigs.file("TwiceChip", R"(
+import ClockTree
+device TwiceChip {
+    overlays: CortexM4
+    coreClock: Bus
+    clockTree: [
+        oscillator Rc { frequency: 8000000 },
+        divider Bus { input: Rc divide: clockField { values: [1, 2, 4] } },
+        multiplier Timers { input: Bus factor: 2 when: { node: Bus notEqual: 1 } },
+        multiplier Always { input: Bus factor: 3 }
+    ]
+    clockSettings: [clockSetting Bus { divide: 1 }]
+}
+)");
+  rigs.add("BadWhen", "TwiceChip", R"(
+    clockTree: [multiplier Bad { input: Bus factor: 2 when: { node: Rc notEqual: 1 } }])");
+  rigs.add("Divided", "TwiceChip",
+           "clockSettings: [clockSetting Bus { divide: 4 }]");
+  rigs.add("SlowApb1", "STM32F4Discovery",
+           "clockSettings: [clockSetting Pclk1 { divide: 1 } clockSetting "
+           "Hclk { divide: 4 }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  auto undivided = evaluate(resolver, "TwiceChip");
+  ASSERT_TRUE(undivided.ok) << undivided.error;
+  EXPECT_EQ(undivided.hz("Timers"), 8000000);
+  EXPECT_EQ(undivided.hz("Always"), 24000000);
+  auto divided = evaluate(resolver, "Divided");
+  ASSERT_TRUE(divided.ok) << divided.error;
+  EXPECT_EQ(divided.hz("Bus"), 2000000);
+  EXPECT_EQ(divided.hz("Timers"), 4000000);
+  EXPECT_EQ(divided.hz("Always"), 6000000);
+  // A when names a divider.
+  auto bad = evaluate(resolver, "BadWhen");
+  EXPECT_FALSE(bad.ok);
+  EXPECT_NE(bad.error.find("Bad's when names Rc; it takes a divider"),
+            std::string::npos)
+      << bad.error;
+
+  // STM32F4DISCOVERY: APB1 / 4 = 42 MHz, its timers 84; APB2 / 2 = 84 MHz,
+  // its timers 168.
+  auto disco = evaluate(resolver, "STM32F4Discovery");
+  ASSERT_TRUE(disco.ok) << disco.error;
+  EXPECT_EQ(disco.hz("Apb1Timers"), 84000000);
+  EXPECT_EQ(disco.hz("Apb2Timers"), 168000000);
+  EXPECT_EQ(disco.node("Apb1Timers")->factors.at("factor"), 2);
+  // APB1 undivided: its timers run at the bus clock.
+  auto slow = evaluate(resolver, "SlowApb1");
+  ASSERT_TRUE(slow.ok) << slow.error;
+  EXPECT_EQ(slow.hz("Pclk1"), 42000000);
+  EXPECT_EQ(slow.hz("Apb1Timers"), 42000000);
+  EXPECT_EQ(slow.node("Apb1Timers")->factors.at("factor"), 1);
+  auto tim2 = clockOf(resolver, "STM32F4Discovery", "TIM2");
+  ASSERT_TRUE(tim2.ok) << tim2.error;
+  EXPECT_EQ(tim2.node, "Apb1Timers");
+  EXPECT_EQ(tim2.hz, 84000000);
+
+  // G0: TIMPCLK is PCLK at /1 (64 MHz).
+  auto g0 = evaluate(resolver, "NucleoG0B1RE");
+  ASSERT_TRUE(g0.ok) << g0.error;
+  EXPECT_EQ(g0.hz("Timpclk"), 64000000);
+}
+
+// A peripheral with its own clock mux (STM32G0 USARTxSEL) names it as its
+// kernelClock: baud rates and needs use that clock, and the sequence writes
+// the mux so the register matches the settings.
+TEST(ClockTree, KernelClocksComeFromTheirMux) {
+  Rigs rigs;
+  rigs.add("ConsoleOnHsi", "NucleoG0B1RE",
+           "clockSettings: [clockSetting Usart2Clock { select: Hsi16 }]");
+  rigs.add("ConsoleOnLse", "NucleoG0B1RE",
+           "clockSettings: [clockSetting Usart2Clock { select: Lse }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  auto stock = clockOf(resolver, "NucleoG0B1RE", "USART2");
+  ASSERT_TRUE(stock.ok) << stock.error;
+  EXPECT_EQ(stock.node, "Usart2Clock");
+  EXPECT_EQ(stock.hz, 64000000); // PCLK, the reset choice
+
+  auto hsi = clockOf(resolver, "ConsoleOnHsi", "USART2");
+  ASSERT_TRUE(hsi.ok) << hsi.error;
+  EXPECT_EQ(hsi.hz, 16000000);
+  std::string error;
+  auto ops = operations(resolver, "ConsoleOnHsi", error);
+  ASSERT_FALSE(ops.empty()) << error;
+  // RCC_CCIPR USART2SEL (bits 3:2) = 10, HSI16.
+  EXPECT_TRUE(contains(ops, M(0x40021054, 0x3F3F, 0x8)));
+  auto stockOps = operations(resolver, "NucleoG0B1RE", error);
+  EXPECT_TRUE(contains(stockOps, M(0x40021054, 0x3F3F, 0x0))) << error;
+
+  // The board gives no LSE crystal.
+  auto lse = clockOf(resolver, "ConsoleOnLse", "USART2");
+  EXPECT_FALSE(lse.ok);
+  EXPECT_NE(lse.error.find("USART2's clock Usart2Clock has no clock: Lse has "
+                           "no frequency"),
+            std::string::npos)
+      << lse.error;
+}
+
+// A need that scales with how a peripheral is used: a uart's clock is at
+// least 16 times its baud rate (8 on AVR's double speed, 3 on the G0's
+// LPUART). It is checked where the build knows the baud rate.
+TEST(ClockTree, UartsNeedAClockForTheirBaudRate) {
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  auto clock = [&](const std::string &board, const std::string &uart,
+                   int64_t baud) {
+    std::string error;
+    auto hw = resolver.resolve("", board, &error);
+    EXPECT_TRUE(hw.has_value()) << error;
+    return peripheralClock(*hw, evaluateClockTree(*hw), uart,
+                           {{"baud", baud}});
+  };
+  // STM32F4DISCOVERY's USART2 runs from APB1, 42 MHz.
+  EXPECT_TRUE(clock("STM32F4Discovery", "USART2", 115200).ok);
+  auto fast = clock("STM32F4Discovery", "USART2", 3000000);
+  EXPECT_FALSE(fast.ok);
+  EXPECT_NE(fast.error.find("USART2's clock Pclk1 is 42 MHz, below the 48 MHz "
+                            "it needs for baud 3000000 (16 x baud) (RM0090 "
+                            "USART: 16x oversampling)"),
+            std::string::npos)
+      << fast.error;
+  // Without a baud rate the need is not checked.
+  std::string error;
+  auto hw = resolver.resolve("", "STM32F4Discovery", &error);
+  ASSERT_TRUE(hw.has_value()) << error;
+  EXPECT_TRUE(peripheralClock(*hw, evaluateClockTree(*hw), "USART2").ok);
+
+  // The Uno's USART0 runs from the 16 MHz CPU clock: 2 Mbaud in double
+  // speed, not 4.
+  EXPECT_TRUE(clock("ArduinoUno", "Usart0", 2000000).ok);
+  EXPECT_FALSE(clock("ArduinoUno", "Usart0", 4000000).ok);
+  // Pico 2's UART0 runs from clk_peri, its kernel clock.
+  auto pico = clock("RaspberryPiPico2", "UART0", 115200);
+  ASSERT_TRUE(pico.ok) << pico.error;
+  EXPECT_EQ(pico.node, "ClkPeri");
+  EXPECT_EQ(pico.hz, 150000000);
+}
