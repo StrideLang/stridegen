@@ -25,7 +25,9 @@
 
 #include "stride/stridegen/codevalidator.hpp"
 
+#include "stride/parser/expressionnode.h"
 #include "stride/parser/memberaccessnode.h"
+#include "stride/parser/valuenode.h"
 #include "stride/stridegen/codeanalysis.hpp"
 #include "stride/utils/astfunctions.h"
 #include "stride/utils/astquery.h"
@@ -569,6 +571,86 @@ void appendDiagnostics(std::vector<LangError> &dst,
   dst.insert(dst.end(), src.begin(), src.end());
 }
 
+// The names a stream writes: its last member, or each member of a last list
+void collectStreamDestinations(const ASTNode &node,
+                               std::set<std::string> &names) {
+  if (!node) {
+    return;
+  }
+  if (node->getNodeType() == AST::Stream) {
+    collectStreamDestinations(
+        std::static_pointer_cast<StreamNode>(node)->getRight(), names);
+    return;
+  }
+  if (node->getNodeType() == AST::List) {
+    for (const auto &child : node->getChildren()) {
+      collectStreamDestinations(child, names);
+    }
+    return;
+  }
+  if (node->getNodeType() == AST::Entity || node->getNodeType() == AST::Array) {
+    names.insert(ASTQuery::getNodeName(node));
+  }
+}
+
+// Whether the constant's value is in its declaration (not one the compiler
+// filled in from the schema)
+bool constantHasDeclaredValue(const std::shared_ptr<DeclarationNode> &decl) {
+  for (const auto &property : decl->getProperties()) {
+    if (property && property->getName() == "value" &&
+        !property->getCompilerProperty("defaultFilled")) {
+      auto value = property->getValue();
+      return value && value->getNodeType() != AST::None;
+    }
+  }
+  return false;
+}
+
+void checkDefaultsReady(const ASTNode &node, ScopeStack scope,
+                        const ASTNode &tree,
+                        const std::set<std::string> &filledAtLoad,
+                        std::vector<LangError> &errors) {
+  if (!node || (node->getNodeType() != AST::Declaration &&
+                node->getNodeType() != AST::ArrayDeclaration)) {
+    return;
+  }
+  auto decl = std::static_pointer_cast<DeclarationNode>(node);
+  for (const char *name : {"default", "value"}) {
+    auto value = decl->getPropertyValue(name);
+    if (!value || value->getNodeType() != AST::Entity) {
+      continue;
+    }
+    auto source = ASTQuery::findDeclarationForNode(value, scope, tree);
+    if (!source || source->getEntityType() != "constant") {
+      continue;
+    }
+    if (constantHasDeclaredValue(source) ||
+        filledAtLoad.count(source->getName())) {
+      continue;
+    }
+    LangError error;
+    error.type = LangError::DefaultNotReady;
+    value->copyLocationTo(error);
+    if (value->getLine() <= 0) {
+      decl->copyLocationTo(error);
+    }
+    error.errorTokens = {decl->getName(), source->getName()};
+    errors.push_back(error);
+  }
+  // The declarations it holds (a module's entities, a domain's inputs)
+  auto members = ASTQuery::getModuleEntities(decl);
+  scope.push_back({decl, members});
+  for (const auto &property : decl->getProperties()) {
+    auto value = property ? property->getValue() : nullptr;
+    if (!value || value->getNodeType() != AST::List) {
+      continue;
+    }
+    for (const auto &child : value->getChildren()) {
+      checkDefaultsReady(child, scope, tree, filledAtLoad, errors);
+    }
+  }
+}
+
 } // namespace
 
 CodeValidator::CodeValidator(const ASTNode &tree, Options options)
@@ -608,6 +690,36 @@ CodeValidator::findBroadcastMismatches(const ASTNode &tree) {
 std::vector<LangError> CodeValidator::findUnsizedPorts(const ASTNode &tree) {
   std::vector<LangError> errors;
   collectUnsizedPorts(tree, {}, tree, errors);
+  return errors;
+}
+
+std::vector<LangError> CodeValidator::findDefaultsNotReady(const ASTNode &tree) {
+  std::vector<LangError> errors;
+  if (!tree) {
+    return errors;
+  }
+  // Constants filled at load: by top-level streams and domains' onLoad
+  std::set<std::string> filledAtLoad;
+  for (const auto &child : tree->getChildren()) {
+    if (!child) {
+      continue;
+    }
+    if (child->getNodeType() == AST::Stream) {
+      collectStreamDestinations(child, filledAtLoad);
+    } else if (child->getNodeType() == AST::Declaration) {
+      auto onLoad =
+          std::static_pointer_cast<DeclarationNode>(child)->getPropertyValue(
+              "onLoad");
+      if (onLoad && onLoad->getNodeType() == AST::List) {
+        for (const auto &stream : onLoad->getChildren()) {
+          collectStreamDestinations(stream, filledAtLoad);
+        }
+      }
+    }
+  }
+  for (const auto &child : tree->getChildren()) {
+    checkDefaultsReady(child, {}, tree, filledAtLoad, errors);
+  }
   return errors;
 }
 
@@ -1522,6 +1634,7 @@ void CodeValidator::validate() {
   appendDiagnostics(m_errors, findUnsizedPorts(m_tree));
   appendDiagnostics(m_errors, ASTValidation::findReactionMainInputs(m_tree));
   appendDiagnostics(m_errors, findInvalidCrossDomainAccess(m_tree));
+  appendDiagnostics(m_errors, findDefaultsNotReady(m_tree));
   validateLoopIteratorTripCounts(m_tree, m_errors);
   appendDiagnostics(m_errors,
                     ASTValidation::findInvalidConnectionProperties(m_tree));
@@ -1782,8 +1895,19 @@ void CodeValidator::validateArraySizes(const ASTNode &node,
       errors.push_back(error);
     }
   }
+  // Inside a declaration its own members are in scope: a module's array
+  // sized by a constant the module declares
+  ScopeStack childScope = scope;
+  if (node->getNodeType() == AST::Declaration ||
+      node->getNodeType() == AST::ArrayDeclaration) {
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    auto members = ASTQuery::getModuleEntities(decl);
+    if (!members.empty()) {
+      childScope.push_back({decl, members});
+    }
+  }
   for (const ASTNode &child : node->getChildren()) {
-    validateArraySizes(child, errors, scope);
+    validateArraySizes(child, errors, childScope);
   }
 }
 
@@ -1855,6 +1979,7 @@ void CodeValidator::validateConstraints(const ASTNode &tree) {
           ScopeStack subScope = {
               {decl, entitiesNode ? entitiesNode->getChildren()
                                   : std::vector<ASTNode>{}}};
+          m_inCallableBody = true;
           for (const auto &streamChild : streamsNode->getChildren()) {
             if (streamChild && streamChild->getNodeType() == AST::Stream) {
               validateConstraintsForStream(
@@ -1862,6 +1987,7 @@ void CodeValidator::validateConstraints(const ASTNode &tree) {
                   tree);
             }
           }
+          m_inCallableBody = false;
         }
       } else if (decl->getEntityType() == "state") {
         validateStateConstraints(decl, ScopeStack(), tree);
@@ -2104,10 +2230,14 @@ std::vector<ASTNode> CodeValidator::resolveConstraintNode(
           __FILE__, __LINE__)};
     }
     if (pp->getPropertyName() == "rate") {
-      return {std::make_shared<ValueNode>(
-          CodeAnalysis::evaluateRateMemberAccess(pp->getEntity(), scopeStack,
-                                                 declaration, function, tree),
-          __FILE__, __LINE__)};
+      double rate = CodeAnalysis::evaluateRateMemberAccess(
+          pp->getEntity(), scopeStack, declaration, function, tree);
+      if (rate == -1.0 && m_inCallableBody) {
+        // Not known here: a call inside a module whose rate comes from the
+        // module's own call. Elsewhere -1 is a domain without a rate.
+        return {std::make_shared<AST>()};
+      }
+      return {std::make_shared<ValueNode>(rate, __FILE__, __LINE__)};
     }
     return {std::make_shared<AST>()};
   }
@@ -2119,6 +2249,24 @@ std::vector<ASTNode> CodeValidator::resolveConstraintNode(
     ASTRuntime::resolveFunction(functionInstance, previous, output, status);
     if (!status.ok) {
       LangError &err = status.err;
+      if (err.type != LangError::ConstraintFail) {
+        // Not a failed check: the values couldn't be evaluated while
+        // compiling (a comparison of something that isn't a value), so
+        // the constraint is not checked
+        err = LangError();
+        err.type = LangError::ConstraintFail;
+        err.severity = LangError::Warning;
+        err.errorTokens = {functionInstance->getName(), "", "",
+                           "Constraint not checked: its values can't be "
+                           "evaluated while compiling."};
+        err.errorTokens[1] = functionInstance->getFilename();
+        err.errorTokens[2] = std::to_string(functionInstance->getLine());
+        err.filename = functionInstance->getFilename();
+        err.lineNumber = functionInstance->getLine();
+        m_warnings.push_back(err);
+        // Its result is unknown too, so what it feeds (an Error) can't fire
+        return {std::make_shared<AST>()};
+      }
       err.filename = functionInstance->getFilename();
       err.lineNumber = functionInstance->getLine();
       if (err.errorTokens.empty()) {
@@ -2129,6 +2277,71 @@ std::vector<ASTNode> CodeValidator::resolveConstraintNode(
       m_errors.push_back(err);
     }
     return output;
+  }
+  if (node->getNodeType() == AST::Expression) {
+    // Arithmetic on sizes and rates: VectorAPort.size * (VectorAPort.size - 1)
+    auto expr = std::static_pointer_cast<ExpressionNode>(node);
+    auto valueOf = [&](const ASTNode &operand, double &value,
+                       bool &isInt) -> bool {
+      auto resolved = resolveConstraintNode(operand, {}, function, declaration,
+                                            scopeStack, tree);
+      if (resolved.size() != 1 || !resolved[0]) {
+        return false;
+      }
+      if (resolved[0]->getNodeType() == AST::Int) {
+        value = static_cast<double>(
+            std::static_pointer_cast<ValueNode>(resolved[0])->getIntValue());
+        return true;
+      }
+      if (resolved[0]->getNodeType() == AST::Real) {
+        value = std::static_pointer_cast<ValueNode>(resolved[0])->getRealValue();
+        isInt = false;
+        return true;
+      }
+      return false;
+    };
+    double left = 0.0;
+    double right = 0.0;
+    bool isInt = true;
+    double result = 0.0;
+    bool known = false;
+    if (expr->isUnary()) {
+      if (expr->getExpressionType() == ExpressionNode::UnaryMinus &&
+          valueOf(expr->getValue(), left, isInt)) {
+        result = -left;
+        known = true;
+      }
+    } else if (valueOf(expr->getLeft(), left, isInt) &&
+               valueOf(expr->getRight(), right, isInt)) {
+      known = true;
+      switch (expr->getExpressionType()) {
+      case ExpressionNode::Multiply:
+        result = left * right;
+        break;
+      case ExpressionNode::Add:
+        result = left + right;
+        break;
+      case ExpressionNode::Subtract:
+        result = left - right;
+        break;
+      case ExpressionNode::Divide:
+        known = right != 0.0;
+        result = known ? left / right : 0.0;
+        isInt = isInt && known &&
+                static_cast<int64_t>(left) % static_cast<int64_t>(right) == 0;
+        break;
+      default:
+        known = false;
+      }
+    }
+    if (known) {
+      if (isInt) {
+        return {std::make_shared<ValueNode>(static_cast<int64_t>(result),
+                                            __FILE__, __LINE__)};
+      }
+      return {std::make_shared<ValueNode>(result, __FILE__, __LINE__)};
+    }
+    return {node};
   }
   if (node->getNodeType() == AST::Entity) {
     return {};

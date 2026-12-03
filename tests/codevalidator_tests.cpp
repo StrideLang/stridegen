@@ -936,6 +936,193 @@ signal Level { type: Real domain: Holder.anything default: 0 }
   EXPECT_TRUE(warned);
 }
 
+// A signal only read as a call's property (a parameter that holds its
+// default) takes the rate of the call that reads it
+TEST(CodeValidator, CallPropertySignalsTakeTheCallsRate) {
+  ValidatedProgram program(R"(
+import Dsp::Generators as Generators
+_domainDefinition RootDomain { framework: _JitFramework rate: none }
+_domainDefinition AudioDomain { framework: _JitFramework rate: 48000 parentDomain: RootDomain }
+
+signal Freq { domain: AudioDomain default: 480.0 type: Real }
+signal Out { domain: AudioDomain default: 0.0 type: Real }
+
+Generators::Oscillator(frequency: Freq) >> Out;
+)",
+                           "temp_validator_property_rate.stride");
+  ASSERT_NE(program.tree, nullptr);
+  EXPECT_TRUE(program.errorsOfType(LangError::UnresolvedRate).empty())
+      << program.allErrors();
+  auto freq = ASTQuery::findDeclarationByName("Freq", {}, program.tree);
+  ASSERT_NE(freq, nullptr);
+  EXPECT_DOUBLE_EQ(CodeAnalysis::getNodeRate(freq, {}, program.tree), 48000.0);
+}
+
+// One held in another domain than the call's has its own domain's rate
+TEST(CodeValidator, CallPropertySignalsInAnotherDomainKeepTheirDomainsRate) {
+  ValidatedProgram program(R"(
+import Dsp::Generators as Generators
+_domainDefinition RootDomain { framework: _JitFramework rate: none }
+_domainDefinition ControlDomain { framework: _JitFramework rate: 100 parentDomain: RootDomain }
+_domainDefinition AudioDomain { framework: _JitFramework rate: 48000 parentDomain: RootDomain }
+
+signal Freq { domain: ControlDomain default: 480.0 type: Real }
+signal Out { domain: AudioDomain default: 0.0 type: Real }
+
+Generators::Oscillator(frequency: Freq) >> Out;
+)",
+                           "temp_validator_property_rate_split.stride");
+  ASSERT_NE(program.tree, nullptr);
+  EXPECT_TRUE(program.errorsOfType(LangError::UnresolvedRate).empty())
+      << program.allErrors();
+  auto freq = ASTQuery::findDeclarationByName("Freq", {}, program.tree);
+  ASSERT_NE(freq, nullptr);
+  EXPECT_DOUBLE_EQ(CodeAnalysis::getNodeRate(freq, {}, program.tree), 100.0);
+}
+
+// A module's array may be sized by a constant the module declares
+TEST(CodeValidator, ModuleArraySizedByItsOwnConstant) {
+  ValidatedProgram program(R"(
+module Table {
+    ports: [
+        mainOutputPort OutputPort { entity: Output }
+    ]
+    entities: [
+        signal Output { type: Real domain: OutputPort.domain }
+        constant Size8 { type: Int value: 8 }
+        signal Values[Size8] { type: Real domain: OutputPort.domain }
+    ]
+    streams: [
+        Values[2] >> Output;
+    ]
+}
+signal Out { type: Real domain: RootDomain }
+Table() >> Out;
+)",
+                           "temp_validator_module_constant_size.stride");
+  ASSERT_NE(program.tree, nullptr);
+  EXPECT_TRUE(program.errorsOfType(LangError::InvalidIndexType).empty())
+      << program.allErrors();
+}
+
+// A constraint can compute with sizes: n * 2 is checked against the call
+TEST(CodeValidator, ConstraintArithmeticOnSizes) {
+  ValidatedProgram ok(R"(
+module Doubled {
+    ports: [
+        mainInputPort InputPort { entity: Input }
+        mainOutputPort OutputPort { entity: Output }
+    ]
+    entities: [
+        signal Input[InputPort.size] { type: Real domain: OutputPort.domain }
+        signal Output[OutputPort.size] { type: Real domain: OutputPort.domain }
+    ]
+    streams: [
+        Input >> Output[0:InputPort.size - 1];
+    ]
+    constraints: [
+        [InputPort.size * 2, OutputPort.size] >> NotEqual() >> Error(message: "Doubled needs twice as many outputs as inputs.");
+    ]
+}
+signal A[2] { type: Real domain: RootDomain }
+signal B[4] { type: Real domain: RootDomain }
+A >> Doubled() >> B;
+)",
+                      "temp_validator_constraint_arith_ok.stride");
+  ASSERT_NE(ok.tree, nullptr);
+  EXPECT_TRUE(ok.errorsOfType(LangError::ConstraintFail).empty())
+      << ok.allErrors();
+
+  ValidatedProgram wrong(R"(
+module Doubled {
+    ports: [
+        mainInputPort InputPort { entity: Input }
+        mainOutputPort OutputPort { entity: Output }
+    ]
+    entities: [
+        signal Input[InputPort.size] { type: Real domain: OutputPort.domain }
+        signal Output[OutputPort.size] { type: Real domain: OutputPort.domain }
+    ]
+    streams: [
+        Input >> Output[0:InputPort.size - 1];
+    ]
+    constraints: [
+        [InputPort.size * 2, OutputPort.size] >> NotEqual() >> Error(message: "Doubled needs twice as many outputs as inputs.");
+    ]
+}
+signal A[2] { type: Real domain: RootDomain }
+signal C[3] { type: Real domain: RootDomain }
+A >> Doubled() >> C;
+)",
+                         "temp_validator_constraint_arith_wrong.stride");
+  ASSERT_NE(wrong.tree, nullptr);
+  auto errors = wrong.errorsOfType(LangError::ConstraintFail);
+  ASSERT_EQ(errors.size(), 1u) << wrong.allErrors();
+  EXPECT_NE(errors[0].getErrorText().find("twice as many outputs"),
+            std::string::npos);
+}
+
+// A default may be a literal, or a constant that has its value before
+// defaults are set: declared, or filled by a top-level stream (at load)
+TEST(CodeValidator, DefaultsFromReadyConstants) {
+  ValidatedProgram program(R"(
+constant Gain { type: Real value: 2.0 }
+constant Half { type: Real }
+0.5 >> Half;
+constant On { type: Int value: 1 }
+signal A { type: Real default: Gain domain: RootDomain }
+signal B { type: Real default: Half domain: RootDomain }
+signal C { type: Int default: On domain: RootDomain }
+A + B >> A;
+)",
+                           "temp_validator_default_constant.stride");
+  ASSERT_NE(program.tree, nullptr);
+  EXPECT_TRUE(program.errorsOfType(LangError::DefaultNotReady).empty())
+      << program.allErrors();
+  EXPECT_TRUE(program.errorsOfType(LangError::InvalidPortType).empty())
+      << program.allErrors();
+}
+
+// A constant filled only by a module's own streams has no value yet when
+// the module's defaults are set
+TEST(CodeValidator, DefaultFromConstantFilledLaterIsAnError) {
+  ValidatedProgram program(R"(
+module Late {
+    ports: [
+        mainOutputPort OutputPort { entity: Output }
+    ]
+    entities: [
+        constant Start { type: Real }
+        signal Output { type: Real domain: OutputPort.domain default: Start }
+    ]
+    streams: [
+        2.0 >> Start;
+    ]
+}
+signal Out { type: Real domain: RootDomain }
+Late() >> Out;
+)",
+                           "temp_validator_default_constant_late.stride");
+  ASSERT_NE(program.tree, nullptr);
+  auto errors = program.errorsOfType(LangError::DefaultNotReady);
+  ASSERT_EQ(errors.size(), 1u) << program.allErrors();
+  EXPECT_EQ(errors[0].errorTokens[0], "Output");
+  EXPECT_EQ(errors[0].errorTokens[1], "Start");
+}
+
+// A signal is not a default: only literals and constants are
+TEST(CodeValidator, DefaultFromSignalIsAnError) {
+  ValidatedProgram program(R"(
+signal Source { type: Real default: 1.0 domain: RootDomain }
+signal Copy { type: Real default: Source domain: RootDomain }
+Copy + 1.0 >> Copy;
+)",
+                           "temp_validator_default_signal.stride");
+  ASSERT_NE(program.tree, nullptr);
+  EXPECT_FALSE(program.errorsOfType(LangError::InvalidPortType).empty())
+      << program.allErrors();
+}
+
 // What a state's streams leave without a rate gets the rate of the domain
 // that ticks its state machine
 TEST(CodeValidator, StateStreamsTakeTheRateOfTheTickingDomain) {

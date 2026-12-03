@@ -299,6 +299,50 @@ void RateAndTypeResolver::resolveStreamRates(
     return -1.0;
   };
 
+  // A signal passed as a call's property is read each time the call runs,
+  // so when nothing else gives it a rate (a parameter that only holds its
+  // default) it takes the call's.
+  auto resolvePropertyRates = [&](const ASTNode &node) {
+    if (!node || node->getNodeType() != AST::Function) {
+      return;
+    }
+    auto func = std::static_pointer_cast<FunctionNode>(node);
+    double callRate = CodeAnalysis::getNodeRate(func, scope, m_ctx.tree);
+    if (callRate < 0 && fallbackToDomainDefault) {
+      callRate = resolveDefaultDomainRate(func);
+    }
+    if (callRate <= 0) {
+      return;
+    }
+    std::string callDom =
+        CodeAnalysis::getNodeDomainName(func, scope, m_ctx.tree);
+    for (const auto &prop : func->getProperties()) {
+      ASTNode value = prop ? prop->getValue() : nullptr;
+      if (!value || (value->getNodeType() != AST::Entity &&
+                     value->getNodeType() != AST::Array)) {
+        continue;
+      }
+      if (CodeAnalysis::getNodeRate(value, scope, m_ctx.tree) >= 0) {
+        continue;
+      }
+      std::string valueDom =
+          CodeAnalysis::getNodeDomainName(value, scope, m_ctx.tree);
+      if (!callDom.empty() && !valueDom.empty() && callDom != valueDom) {
+        // Held in another domain (a control rate parameter of an audio
+        // call): it has that domain's rate
+        auto valueDomDecl =
+            ASTQuery::findDomainDeclaration(valueDom, m_ctx.tree);
+        double ownRate =
+            valueDomDecl ? ASTQuery::getDomainDefaultRate(valueDomDecl) : -1.0;
+        if (ownRate > 0) {
+          setNodeRate(value, ownRate, scope, m_ctx.tree);
+        }
+        continue;
+      }
+      setNodeRate(value, callRate, scope, m_ctx.tree);
+    }
+  };
+
   ASTNode left = stream->getLeft();
   ASTNode right = stream->getRight();
   double rate = CodeAnalysis::getNodeRate(left, scope, m_ctx.tree);
@@ -313,11 +357,12 @@ void RateAndTypeResolver::resolveStreamRates(
   } else {
     setNodeRate(left, rate, scope, m_ctx.tree);
   }
+  resolvePropertyRates(left);
   if (!right) {
     return;
   }
 
-  auto propagateToRightTarget = [&](const ASTNode &target) {
+  auto propagateRate = [&](const ASTNode &target) {
     double targetRate = CodeAnalysis::getNodeRate(target, scope, m_ctx.tree);
     bool targetAdaptsInputRate =
         target && target->getNodeType() == AST::Function &&
@@ -344,6 +389,10 @@ void RateAndTypeResolver::resolveStreamRates(
     } else if (right->getNodeType() != AST::Stream) {
       setNodeRate(target, targetRate, scope, m_ctx.tree);
     }
+  };
+  auto propagateToRightTarget = [&](const ASTNode &target) {
+    propagateRate(target);
+    resolvePropertyRates(target);
   };
 
   if (right->getNodeType() == AST::Stream) {

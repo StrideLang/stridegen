@@ -73,6 +73,11 @@ public:
   static std::vector<LangError>
   findInvalidCrossDomainAccess(const ASTNode &tree);
 
+  // A default (or value) may name a constant only if the constant has its
+  // value before defaults are set: given in its declaration, or filled by a
+  // top-level stream or a domain's onLoad (both run at load, before init).
+  static std::vector<LangError> findDefaultsNotReady(const ASTNode &tree);
+
   // Resource dependency and conflict validation: checks that operations in each
   // active domain have their required resources (and transitive dependsOn)
   // satisfied by the domain, and enforces exclusive resources, maxInstances,
@@ -126,6 +131,9 @@ private:
   std::vector<LangError> m_errors;
   std::vector<LangError> m_warnings;
   Options m_options;
+  // Set while checking the calls inside a module's, reaction's or loop's
+  // own streams: rates that come from its ports aren't known there
+  bool m_inCallableBody{false};
 };
 
 } // namespace strd
