@@ -26,12 +26,14 @@
 #include "stride/utils/astquery.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <tuple>
 
 namespace strd {
 
@@ -816,6 +818,12 @@ std::vector<Peripheral> ResolvedHardware::peripherals() const {
       p.enableBit = static_cast<int>(
           intOf(ASTQuery::recordValue(enable, "bit")).value_or(0));
     }
+    for (const auto &alias : listItems(decl->getPropertyValue("alsoAs"))) {
+      const std::string kind = ASTQuery::valueText(alias);
+      if (!kind.empty()) {
+        p.alsoAs.push_back(kind);
+      }
+    }
     p.declaration = decl;
     result.push_back(std::move(p));
   }
@@ -827,6 +835,101 @@ ResolvedHardware::peripheral(const std::string &name) const {
   for (auto &p : peripherals()) {
     if (p.name == name) {
       return p;
+    }
+  }
+  return std::nullopt;
+}
+
+std::vector<I2cPortConfig> ResolvedHardware::i2cPorts() const {
+  std::vector<I2cPortConfig> result;
+  for (const auto &item : listItems(property("buses"))) {
+    auto decl = asDeclaration(item);
+    if (!decl || decl->getEntityType() != "i2cPort") {
+      continue;
+    }
+    result.push_back(I2cPortConfig::fromDeclaration(decl));
+  }
+  return result;
+}
+
+std::optional<I2cPortConfig>
+ResolvedHardware::i2cPort(const std::string &name) const {
+  for (auto &p : i2cPorts()) {
+    if (p.name == name) {
+      return p;
+    }
+  }
+  return std::nullopt;
+}
+
+std::vector<I2cDeviceConfig> ResolvedHardware::i2cDevices() const {
+  std::vector<I2cDeviceConfig> raw;
+  for (const auto &item : listItems(property("busDevices"))) {
+    auto decl = asDeclaration(item);
+    if (!decl || decl->getEntityType() != "i2cDevice") {
+      continue;
+    }
+    raw.push_back(I2cDeviceConfig::fromDeclaration(decl));
+  }
+  // Resolve aliases: inherit port/address/limits/sideband pins from the target
+  // device while keeping `aliases` populated so conflict checks know it refers
+  // to the same physical chip.
+  std::map<std::string, size_t> byName;
+  for (size_t i = 0; i < raw.size(); ++i) {
+    byName[raw[i].name] = i;
+  }
+  for (auto &dev : raw) {
+    if (dev.aliases.empty()) {
+      continue;
+    }
+    std::set<std::string> visited{dev.name};
+    std::string targetName = dev.aliases;
+    const I2cDeviceConfig *target = nullptr;
+    while (!targetName.empty()) {
+      if (!visited.insert(targetName).second) {
+        target = nullptr;
+        break;
+      }
+      auto it = byName.find(targetName);
+      if (it == byName.end()) {
+        target = nullptr;
+        break;
+      }
+      const auto &cand = raw[it->second];
+      if (cand.aliases.empty()) {
+        target = &cand;
+        break;
+      }
+      targetName = cand.aliases;
+    }
+    if (target) {
+      if (dev.port.empty()) {
+        dev.port = target->port;
+        dev.portBoardQualifier = target->portBoardQualifier;
+      }
+      if (!dev.address) {
+        dev.address = target->address;
+        dev.addressBits = target->addressBits;
+      }
+      if (!dev.maxSpeedHz) {
+        dev.maxSpeedHz = target->maxSpeedHz;
+      }
+      if (dev.resetPin.empty()) {
+        dev.resetPin = target->resetPin;
+      }
+      if (dev.irqPin.empty()) {
+        dev.irqPin = target->irqPin;
+      }
+    }
+  }
+  return raw;
+}
+
+std::optional<I2cDeviceConfig>
+ResolvedHardware::i2cDevice(const std::string &name) const {
+  for (auto &d : i2cDevices()) {
+    if (d.name == name) {
+      return d;
     }
   }
   return std::nullopt;
@@ -1636,7 +1739,8 @@ public:
   explicit HardwareSchema(const std::string &strideroot) {
     // Object has _Base; the others are what hardware files are written in.
     static const char *files[] = {"Object",     "Framework", "Gpio",
-                                  "Peripheral", "Flasher",   "ClockTree"};
+                                  "Peripheral", "Bus",       "I2c",
+                                  "Flasher",    "ClockTree"};
     std::map<std::string, std::shared_ptr<DeclarationNode>> bySymbol;
     std::map<std::string, std::shared_ptr<DeclarationNode>> byTypeName;
     for (const char *file : files) {
@@ -1680,7 +1784,7 @@ public:
           }
           for (const auto &parent :
                listItems(type->getPropertyValue("inherits"))) {
-            const std::string name = ASTQuery::valueText(parent);
+            const std::string name = optionName(parent);
             auto it = bySymbol.find(name);
             if (it == bySymbol.end()) {
               it = byTypeName.find(name);
@@ -1836,6 +1940,8 @@ HardwareResolver::checkHardware(const ResolvedHardware &hardware) const {
       checkChannel(feature, "dac", peripherals, errors);
     }
   }
+  auto i2cErrors = checkI2c(hardware);
+  errors.insert(errors.end(), i2cErrors.begin(), i2cErrors.end());
   return errors;
 }
 
@@ -2003,6 +2109,462 @@ HardwareResolver::pinSetupWrites(const ResolvedHardware &hardware,
   }
 
   return plan.flatten();
+}
+
+namespace {
+
+std::optional<int64_t> i2cSpeedOf(const ASTNode &node) {
+  if (auto v = intOf(node)) {
+    return v;
+  }
+  const std::string name = optionName(node);
+  if (name == "StandardMode") {
+    return 100000;
+  }
+  if (name == "FastMode") {
+    return 400000;
+  }
+  if (name == "FastModePlus") {
+    return 1000000;
+  }
+  return std::nullopt;
+}
+
+std::string chipPinKey(const BoardPin &pin) {
+  if (!pin.port.empty() && pin.bit >= 0) {
+    return pin.port + ":" + std::to_string(pin.bit);
+  }
+  if (!pin.package.empty()) {
+    return "pkg:" + pin.package;
+  }
+  return pin.label;
+}
+
+std::string formatHex(int64_t value) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "0x%llX",
+                static_cast<unsigned long long>(value));
+  return buf;
+}
+
+} // namespace
+
+I2cPortConfig
+I2cPortConfig::fromDeclaration(const std::shared_ptr<DeclarationNode> &decl) {
+  I2cPortConfig cfg;
+  if (!decl) {
+    return cfg;
+  }
+  cfg.name = decl->getName();
+  cfg.file = decl->getFilename();
+  cfg.line = decl->getLine();
+  cfg.declaration = decl;
+  if (auto ctrl = decl->getPropertyValue("controller")) {
+    cfg.controller = optionName(ctrl);
+    cfg.software = (cfg.controller == "Software");
+  }
+  if (auto sda = decl->getPropertyValue("sda")) {
+    cfg.sda = optionName(sda);
+  }
+  if (auto scl = decl->getPropertyValue("scl")) {
+    cfg.scl = optionName(scl);
+  }
+  cfg.sdaSelect = intOf(decl->getPropertyValue("sdaSelect"));
+  cfg.sclSelect = intOf(decl->getPropertyValue("sclSelect"));
+  if (auto speed = i2cSpeedOf(decl->getPropertyValue("speed"))) {
+    cfg.speedHz = *speed;
+  }
+  if (auto pull = optionName(decl->getPropertyValue("pullUps"));
+      !pull.empty() && pull != "none") {
+    cfg.pullUps = pull;
+  }
+  if (auto role = optionName(decl->getPropertyValue("role"));
+      !role.empty() && role != "none") {
+    cfg.role = role;
+  }
+  if (auto timeout = intOf(decl->getPropertyValue("timeoutMs"))) {
+    cfg.timeoutMs = *timeout;
+  }
+  return cfg;
+}
+
+I2cDeviceConfig
+I2cDeviceConfig::fromDeclaration(const std::shared_ptr<DeclarationNode> &decl) {
+  I2cDeviceConfig cfg;
+  if (!decl) {
+    return cfg;
+  }
+  cfg.name = decl->getName();
+  cfg.file = decl->getFilename();
+  cfg.line = decl->getLine();
+  cfg.declaration = decl;
+  if (auto port = decl->getPropertyValue("port")) {
+    cfg.port = optionName(port);
+    auto ns = port->getNamespaceList();
+    if (!ns.empty()) {
+      cfg.portBoardQualifier = ns.back();
+    }
+  }
+  cfg.address = intOf(decl->getPropertyValue("address"));
+  if (auto bits = intOf(decl->getPropertyValue("addressBits"))) {
+    cfg.addressBits = static_cast<int>(*bits);
+  }
+  cfg.maxSpeedHz = i2cSpeedOf(decl->getPropertyValue("maxSpeed"));
+  if (auto reset = decl->getPropertyValue("resetPin")) {
+    cfg.resetPin = optionName(reset);
+  }
+  if (auto irq = decl->getPropertyValue("irqPin")) {
+    cfg.irqPin = optionName(irq);
+  }
+  if (auto alias = decl->getPropertyValue("aliases")) {
+    cfg.aliases = optionName(alias);
+    auto ns = alias->getNamespaceList();
+    if (!ns.empty()) {
+      cfg.aliasBoardQualifier = ns.back();
+    }
+  }
+  return cfg;
+}
+
+std::vector<GpioError> HardwareResolver::checkI2c(
+    const ResolvedHardware &hardware,
+    const std::vector<I2cDeviceConfig> &extraDevices,
+    const std::vector<GpioPinConfig> &gpioPins) {
+  std::vector<GpioError> errors;
+  const auto ports = hardware.i2cPorts();
+  auto devices = hardware.i2cDevices();
+  for (const auto &extra : extraDevices) {
+    devices.push_back(extra);
+  }
+  if (ports.empty() && devices.empty()) {
+    return errors;
+  }
+
+  // Console pin & peripheral reservations from the board.
+  const std::string consolePeripheral =
+      hardware.recordString("console", "peripheral", "");
+  std::map<std::string, std::string> consolePins;
+  for (const char *role : {"tx", "rx"}) {
+    const std::string label = hardware.recordString("console", role, "");
+    if (auto pin = label.empty() ? std::nullopt : hardware.boardPin(label)) {
+      consolePins[chipPinKey(*pin)] =
+          "console " + std::string(role) + " (" + consolePeripheral + ")";
+    }
+  }
+
+  // Unified chip-pin claim table: chipPinKey -> claimant description.
+  std::map<std::string, std::string> claimedPins;
+  // Hardware controller claim table: controller name -> port name.
+  std::map<std::string, std::string> claimedControllers;
+  std::map<std::string, I2cPortConfig> portsByName;
+
+  for (const auto &port : ports) {
+    portsByName[port.name] = port;
+    bool osManaged = false;
+
+    if (port.controller.empty()) {
+      errors.push_back({port.file, port.line,
+                        "i2cPort '" + port.name + "' needs a controller"});
+    } else if (!port.software) {
+      auto periph = hardware.peripheral(port.controller);
+      if (!periph) {
+        errors.push_back({port.file, port.line,
+                          "i2cPort '" + port.name + "' controller '" +
+                              port.controller + "' is not a peripheral of " +
+                              hardware.name()});
+      } else {
+        const bool canDoI2c =
+            periph->kind == "i2c" || contains(periph->alsoAs, "i2c");
+        if (!canDoI2c) {
+          errors.push_back({port.file, port.line,
+                            "i2cPort '" + port.name + "' controller '" +
+                                port.controller + "' is a '" + periph->kind +
+                                "', not an i2c peripheral"});
+        }
+        osManaged = periph->ip.rfind("linux.", 0) == 0;
+        if (!consolePeripheral.empty() &&
+            port.controller == consolePeripheral) {
+          errors.push_back({port.file, port.line,
+                            "i2cPort '" + port.name + "' uses controller '" +
+                                port.controller + "', which " +
+                                hardware.name() + " reserves for the console"});
+        }
+        // PIO blocks have multiple state machines; ordinary I2C controllers
+        // are exclusive to a single port.
+        if (periph->kind != "pio") {
+          auto [it, inserted] =
+              claimedControllers.emplace(port.controller, port.name);
+          if (!inserted) {
+            errors.push_back({port.file, port.line,
+                              "i2cPort '" + port.name + "' uses controller '" +
+                                  port.controller + "', which i2cPort '" +
+                                  it->second + "' already uses"});
+          }
+        }
+      }
+    }
+
+    if (port.speedHz <= 0) {
+      errors.push_back({port.file, port.line,
+                        "i2cPort '" + port.name +
+                            "' speed must be positive (got " +
+                            std::to_string(port.speedHz) + ")"});
+    }
+    if (port.timeoutMs <= 0) {
+      errors.push_back({port.file, port.line,
+                        "i2cPort '" + port.name +
+                            "' timeoutMs must be positive"});
+    }
+    if (port.pullUps != "ExternalPullUp" && port.pullUps != "InternalPullUp" &&
+        port.pullUps != "PullUpNone") {
+      errors.push_back({port.file, port.line,
+                        "i2cPort '" + port.name + "' has unknown pullUps '" +
+                            port.pullUps + "'"});
+    }
+    if (port.role != "Controller" && port.role != "Target") {
+      errors.push_back({port.file, port.line,
+                        "i2cPort '" + port.name + "' has unknown role '" +
+                            port.role + "'"});
+    }
+
+    if (!osManaged) {
+      auto checkBusPin = [&](const std::string &label, const char *signal,
+                             const std::optional<int64_t> &select) {
+        if (label.empty()) {
+          errors.push_back({port.file, port.line,
+                            "i2cPort '" + port.name + "' needs a " + signal +
+                                " pin"});
+          return std::optional<BoardPin>{};
+        }
+        auto pin = hardware.boardPin(label);
+        if (!pin) {
+          errors.push_back({port.file, port.line,
+                            "i2cPort '" + port.name + "' " + signal + " pin '" +
+                                label + "' is not a pin of " +
+                                hardware.name()});
+          return std::optional<BoardPin>{};
+        }
+        if (!pin->reservedBy.empty()) {
+          errors.push_back({port.file, port.line,
+                            "i2cPort '" + port.name + "' " + signal + " pin '" +
+                                label + "' is reserved by " + pin->reservedBy});
+        }
+        const std::string key = chipPinKey(*pin);
+        if (auto it = consolePins.find(key); it != consolePins.end()) {
+          errors.push_back({port.file, port.line,
+                            "i2cPort '" + port.name + "' " + signal + " pin '" +
+                                label + "' conflicts with " + it->second});
+        }
+        const std::string claimant =
+            "i2cPort '" + port.name + "' " + std::string(signal);
+        if (auto [it, inserted] = claimedPins.emplace(key, claimant);
+            !inserted) {
+          errors.push_back({port.file, port.line,
+                            claimant + " (" + label +
+                                ") conflicts with " + it->second});
+        }
+        if (select && (*select < 0 || *select > 15)) {
+          errors.push_back({port.file, port.line,
+                            "i2cPort '" + port.name + "' " + signal +
+                                "Select must be in 0..15"});
+        }
+        return pin;
+      };
+
+      checkBusPin(port.sda, "sda", port.sdaSelect);
+      checkBusPin(port.scl, "scl", port.sclSelect);
+    }
+  }
+
+  // Index devices by name for alias validation (covers both board/rig
+  // busDevices and top-level rig extraDevices).
+  std::map<std::string, size_t> deviceIndex;
+  for (size_t i = 0; i < devices.size(); ++i) {
+    deviceIndex[devices[i].name] = i;
+  }
+
+  // Duplicate address tracker: (portName, addressBits, address) -> device name.
+  std::map<std::tuple<std::string, int, int64_t>, std::string> claimedAddrs;
+
+  for (auto &dev : devices) {
+    if (!dev.aliases.empty()) {
+      if (!dev.aliasBoardQualifier.empty() &&
+          !hardware.hasLayer(dev.aliasBoardQualifier)) {
+        errors.push_back({dev.file, dev.line,
+                          "i2cDevice '" + dev.name + "' aliases '" +
+                              dev.aliasBoardQualifier + "::" + dev.aliases +
+                              "', which is not in " + hardware.name() +
+                              "'s overlay chain"});
+        continue;
+      }
+      std::set<std::string> visited{dev.name};
+      std::string cur = dev.aliases;
+      const I2cDeviceConfig *target = nullptr;
+      bool cycle = false;
+      while (!cur.empty()) {
+        if (!visited.insert(cur).second) {
+          cycle = true;
+          break;
+        }
+        auto it = deviceIndex.find(cur);
+        if (it == deviceIndex.end()) {
+          break;
+        }
+        const auto &cand = devices[it->second];
+        if (cand.aliases.empty()) {
+          target = &cand;
+          break;
+        }
+        cur = cand.aliases;
+      }
+      if (cycle) {
+        errors.push_back({dev.file, dev.line,
+                          "i2cDevice '" + dev.name +
+                              "' has a cyclic aliases chain"});
+      } else if (!target) {
+        errors.push_back({dev.file, dev.line,
+                          "i2cDevice '" + dev.name + "' aliases unknown "
+                              "i2cDevice '" +
+                              dev.aliases + "'"});
+      }
+      continue;
+    }
+
+    if (!dev.portBoardQualifier.empty() &&
+        !hardware.hasLayer(dev.portBoardQualifier)) {
+      errors.push_back({dev.file, dev.line,
+                        "i2cDevice '" + dev.name + "' port '" +
+                            dev.portBoardQualifier + "::" + dev.port +
+                            "' is not in " + hardware.name() +
+                            "'s overlay chain"});
+      continue;
+    }
+
+    const I2cPortConfig *portCfg = nullptr;
+    if (dev.port.empty()) {
+      errors.push_back({dev.file, dev.line,
+                        "i2cDevice '" + dev.name +
+                            "' needs a port (or aliases)"});
+    } else {
+      auto it = portsByName.find(dev.port);
+      if (it == portsByName.end()) {
+        errors.push_back({dev.file, dev.line,
+                          "i2cDevice '" + dev.name + "' references unknown "
+                              "i2cPort '" +
+                              dev.port + "'"});
+      } else {
+        portCfg = &it->second;
+      }
+    }
+
+    if (dev.addressBits != 7 && dev.addressBits != 10) {
+      errors.push_back({dev.file, dev.line,
+                        "i2cDevice '" + dev.name +
+                            "' addressBits must be 7 or 10 (got " +
+                            std::to_string(dev.addressBits) + ")"});
+    }
+
+    if (!dev.address) {
+      errors.push_back({dev.file, dev.line,
+                        "i2cDevice '" + dev.name + "' needs an address"});
+    } else {
+      const int64_t addr = *dev.address;
+      if (dev.addressBits == 7) {
+        if (addr < 0 || addr > 0x7F) {
+          errors.push_back({dev.file, dev.line,
+                            "i2cDevice '" + dev.name + "' 7-bit address " +
+                                formatHex(addr) + " is out of range (0x00..0x7F)"});
+        } else if (addr < 0x08 || addr > 0x77) {
+          errors.push_back({dev.file, dev.line,
+                            "i2cDevice '" + dev.name + "' address " +
+                                formatHex(addr) +
+                                " is in the reserved I2C address range",
+                            true});
+        }
+      } else if (dev.addressBits == 10 && (addr < 0 || addr > 0x3FF)) {
+        errors.push_back({dev.file, dev.line,
+                          "i2cDevice '" + dev.name + "' 10-bit address " +
+                              formatHex(addr) +
+                              " is out of range (0x000..0x3FF)"});
+      }
+
+      if (portCfg) {
+        auto key = std::make_tuple(portCfg->name, dev.addressBits, addr);
+        if (auto [it, inserted] = claimedAddrs.emplace(key, dev.name);
+            !inserted) {
+          errors.push_back({dev.file, dev.line,
+                            "i2cDevice '" + dev.name + "' uses address " +
+                                formatHex(addr) + " on i2cPort '" +
+                                portCfg->name + "', which i2cDevice '" +
+                                it->second + "' already uses"});
+        }
+      }
+    }
+
+    if (dev.maxSpeedHz) {
+      if (*dev.maxSpeedHz <= 0) {
+        errors.push_back({dev.file, dev.line,
+                          "i2cDevice '" + dev.name +
+                              "' maxSpeed must be positive"});
+      } else if (portCfg && portCfg->speedHz > *dev.maxSpeedHz) {
+        errors.push_back({dev.file, dev.line,
+                          "i2cDevice '" + dev.name + "' maxSpeed (" +
+                              std::to_string(*dev.maxSpeedHz) +
+                              " Hz) is lower than i2cPort '" + portCfg->name +
+                              "' speed (" + std::to_string(portCfg->speedHz) +
+                              " Hz)"});
+      }
+    }
+
+    auto checkSideband = [&](const std::string &label, const char *role) {
+      if (label.empty()) {
+        return;
+      }
+      auto pin = hardware.boardPin(label);
+      if (!pin) {
+        errors.push_back({dev.file, dev.line,
+                          "i2cDevice '" + dev.name + "' " + role + " '" +
+                              label + "' is not a pin of " + hardware.name()});
+        return;
+      }
+      if (!pin->reservedBy.empty()) {
+        errors.push_back({dev.file, dev.line,
+                          "i2cDevice '" + dev.name + "' " + role + " '" +
+                              label + "' is reserved by " + pin->reservedBy});
+      }
+      const std::string key = chipPinKey(*pin);
+      if (auto it = consolePins.find(key); it != consolePins.end()) {
+        errors.push_back({dev.file, dev.line,
+                          "i2cDevice '" + dev.name + "' " + role + " '" +
+                              label + "' conflicts with " + it->second});
+      }
+      const std::string claimant =
+          "i2cDevice '" + dev.name + "' " + std::string(role);
+      if (auto [it, inserted] = claimedPins.emplace(key, claimant); !inserted) {
+        errors.push_back({dev.file, dev.line,
+                          claimant + " (" + label + ") conflicts with " +
+                              it->second});
+      }
+    };
+    checkSideband(dev.resetPin, "resetPin");
+    checkSideband(dev.irqPin, "irqPin");
+  }
+
+  // Cross-check claimed I2C / sideband pins against gpioPins.
+  for (const auto &gpio : gpioPins) {
+    auto pin = hardware.boardPin(gpio.label);
+    if (!pin) {
+      continue;
+    }
+    const std::string key = chipPinKey(*pin);
+    if (auto it = claimedPins.find(key); it != claimedPins.end()) {
+      errors.push_back({gpio.file, gpio.line,
+                        "gpioPin " + gpio.name + " uses " + gpio.label +
+                            ", which conflicts with " + it->second});
+    }
+  }
+
+  return errors;
 }
 
 } // namespace strd

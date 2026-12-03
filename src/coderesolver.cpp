@@ -29,6 +29,7 @@
 #include "passes/connectionanddependencyanalyzer.hpp"
 #include "passes/domainresolver.hpp"
 #include "passes/gpioconfigurator.hpp"
+#include "passes/i2cconfigurator.hpp"
 #include "passes/platforminitializer.hpp"
 #include "passes/policyvariantresolver.hpp"
 #include "passes/rateandtyperesolver.hpp"
@@ -219,6 +220,7 @@ void CodeResolver::process() {
   PlatformInitializer platformInit(*m_ctx);
   DomainResolver domainResolver(*m_ctx);
   GpioConfigurator gpioConfigurator(*m_ctx, platformInit);
+  I2cConfigurator i2cConfigurator(*m_ctx, platformInit);
   PolicyVariantResolver policyResolver(*m_ctx);
   AstNormalizer astNormalizer(*m_ctx);
   StreamExpander streamExpander(*m_ctx);
@@ -230,6 +232,7 @@ void CodeResolver::process() {
   domainResolver.resolveDomainAliases();
   domainResolver.lowerEventDomains();
   gpioConfigurator.processGpio();
+  i2cConfigurator.processI2c();
   platformInit.declarePlatformConstants();
   if (m_ctx->hasErrors()) {
     return;
@@ -244,6 +247,7 @@ void CodeResolver::process() {
 
   ASTFunctions::insertRequiredObjects(m_ctx->tree,
                                       m_ctx->system->getImportTrees());
+  i2cConfigurator.lowerDeviceEntities();
   platformInit.overlayFrameworkDataTypes();
   ASTFunctions::fillDefaultProperties(m_ctx->tree);
   ASTFunctions::processAnoymousDeclarations(m_ctx->tree);
@@ -260,6 +264,7 @@ void CodeResolver::process() {
   // Resolve objects and properties introduced by stream/parallel expansion
   ASTFunctions::insertRequiredObjects(m_ctx->tree,
                                       m_ctx->system->getImportTrees());
+  i2cConfigurator.lowerDeviceEntities();
   platformInit.overlayFrameworkDataTypes();
   ASTFunctions::fillDefaultProperties(m_ctx->tree);
   ASTFunctions::processAnoymousDeclarations(m_ctx->tree);
@@ -287,6 +292,7 @@ void CodeResolver::process() {
 
   rateAndTypeResolver.setPortEntityAttributes({}, m_ctx->tree);
   rateAndTypeResolver.resolveRatesAndTypes({}, m_ctx->tree);
+  i2cConfigurator.lowerDeviceEntities();
   typeCastResolver.resolveTypeCasting();
   rateAndTypeResolver.resolveDeclarationDataTypes();
 

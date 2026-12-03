@@ -987,6 +987,27 @@ StrideSystem::loadImportTree(const std::string &importName,
       dest.push_back(node);
     }
   }
+  // Sync any transitive sub-imports loaded by m_library.loadImport() into
+  // m_systemNodes so downstream passes (CodeResolver, I2cConfigurator,
+  // insertRequiredObjects) see transitively imported packages.
+  for (const auto &[alias, nodes] : m_library.getLibraryMembers()) {
+    auto &aliasDest = m_systemNodes[alias];
+    for (const auto &node : nodes) {
+      if (!node) {
+        continue;
+      }
+      if (auto cond = node->getCompilerProperty("_feature_condition")) {
+        if (!FeatureResolver::isConditionMet(cond, m_featureConfig)) {
+          continue;
+        }
+        node->removeCompilerProperty("_feature_condition");
+      }
+      if (std::find(aliasDest.begin(), aliasDest.end(), node) ==
+          aliasDest.end()) {
+        aliasDest.push_back(node);
+      }
+    }
+  }
   return filteredNodes;
 }
 

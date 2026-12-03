@@ -197,7 +197,49 @@ struct Peripheral {
   std::string clock; // the clockTree node that clocks it: "Pclk1"
   std::optional<int64_t> enableRegister;
   int enableBit = 0;
+  std::vector<std::string> alsoAs; // e.g. ["i2s"] on SPI2, ["i2c", ...] on PIO0
   std::shared_ptr<DeclarationNode> declaration;
+};
+
+// Wired I2C bus port declared in a board or rig `buses:` list.
+struct I2cPortConfig {
+  std::string name;
+  std::string file;
+  int line = 0;
+  std::string controller; // device i2c peripheral (e.g. I2C1) or "Software"
+  bool software = false;  // true when controller is I2c::Software
+  std::string sda;        // board pin label
+  std::string scl;        // board pin label
+  std::optional<int64_t> sdaSelect;
+  std::optional<int64_t> sclSelect;
+  int64_t speedHz = 100000;
+  std::string pullUps = "ExternalPullUp"; // ExternalPullUp, InternalPullUp, PullUpNone
+  std::string role = "Controller";        // Controller, Target
+  int64_t timeoutMs = 50;
+  std::shared_ptr<DeclarationNode> declaration;
+
+  static I2cPortConfig
+  fromDeclaration(const std::shared_ptr<DeclarationNode> &decl);
+};
+
+// Integrated (board) or external (rig) I2C peripheral attached to an i2cPort.
+struct I2cDeviceConfig {
+  std::string name;
+  std::string file;
+  int line = 0;
+  std::string port;               // i2cPort name
+  std::string portBoardQualifier; // optional board qualifier on port:
+  std::optional<int64_t> address;
+  int addressBits = 7;
+  std::optional<int64_t> maxSpeedHz;
+  std::string resetPin;
+  std::string irqPin;
+  std::string aliases;             // integrated board i2cDevice being re-exported
+  std::string aliasBoardQualifier; // optional board qualifier on aliases:
+  std::shared_ptr<DeclarationNode> declaration;
+
+  static I2cDeviceConfig
+  fromDeclaration(const std::shared_ptr<DeclarationNode> &decl);
 };
 
 // An entry of a board's `flashers` list (package Flasher), merged by name
@@ -271,6 +313,11 @@ public:
 
   std::vector<Peripheral> peripherals() const;
   std::optional<Peripheral> peripheral(const std::string &name) const;
+
+  std::vector<I2cPortConfig> i2cPorts() const;
+  std::optional<I2cPortConfig> i2cPort(const std::string &name) const;
+  std::vector<I2cDeviceConfig> i2cDevices() const;
+  std::optional<I2cDeviceConfig> i2cDevice(const std::string &name) const;
 
   std::vector<Flasher> flashers() const;
   // The entry whose kind or name matches, e.g. flasher("openocd").
@@ -354,6 +401,12 @@ public:
   static std::vector<RegisterWrite>
   pinSetupWrites(const ResolvedHardware &hardware,
                  const std::vector<GpioPinConfig> &pins);
+
+  // I2C validation ---------------------------------------------------------
+  static std::vector<GpioError>
+  checkI2c(const ResolvedHardware &hardware,
+           const std::vector<I2cDeviceConfig> &extraDevices = {},
+           const std::vector<GpioPinConfig> &gpioPins = {});
 
 private:
   std::string m_strideroot;

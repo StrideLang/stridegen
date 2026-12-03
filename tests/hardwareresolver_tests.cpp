@@ -1033,3 +1033,249 @@ device Chip {
   EXPECT_TRUE(anyContains(errors, "'PA3' dac unit 'ADC1'", "declares none"));
   EXPECT_EQ(errors.size(), 4u) << ::testing::PrintToString(messages(errors));
 }
+
+TEST(HardwareResolver, I2cBoardIntegratedAndRigExternalOverlays) {
+  ScratchRoot project;
+  project.write("AudioBoard.stride", R"(
+package AudioBoard
+
+hardwareBoard AudioBoard {
+    overlays: STM32F4Discovery
+    buses: [
+        i2cPort AudioI2c {
+            controller: I2C1
+            scl: PB6
+            sda: PB9
+            sclSelect: 4
+            sdaSelect: 4
+            speed: 100000
+            pullUps: I2c::ExternalPullUp
+        },
+        i2cPort HeaderI2c {
+            controller: I2C2
+            scl: PB10
+            sda: PB11
+            sclSelect: 4
+            sdaSelect: 4
+            speed: 100000
+        }
+    ]
+    busDevices: [
+        i2cDevice AudioDac {
+            port: AudioI2c
+            address: 0x4A
+            maxSpeed: 100000
+            resetPin: PD4
+        }
+    ]
+}
+)");
+  project.write("SensorRig.stride", R"(
+package SensorRig
+
+hardwareBoard SensorRig {
+    overlays: AudioBoard
+    buses: [
+        i2cPort HeaderI2c {
+            speed: I2c::FastMode
+        },
+        i2cPort SwBus {
+            controller: I2c::Software
+            scl: PC0
+            sda: PC1
+            speed: 100000
+            pullUps: I2c::InternalPullUp
+        }
+    ]
+    busDevices: [
+        i2cDevice EnvSensor {
+            port: HeaderI2c
+            address: 0x76
+            maxSpeed: 400000
+            irqPin: PC2
+        },
+        i2cDevice MainDac {
+            aliases: AudioBoard::AudioDac
+        }
+    ]
+}
+)");
+
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(project.path());
+  std::string error;
+
+  auto rig = resolver.resolve("STM32F4", "SensorRig", &error);
+  ASSERT_TRUE(rig.has_value()) << error;
+
+  auto errors = resolver.checkHardware(*rig);
+  EXPECT_TRUE(errors.empty()) << ::testing::PrintToString(messages(errors));
+
+  // Verify ports merged cleanly across board -> rig.
+  auto audioPort = rig->i2cPort("AudioI2c");
+  ASSERT_TRUE(audioPort.has_value());
+  EXPECT_EQ(audioPort->controller, "I2C1");
+  EXPECT_EQ(audioPort->scl, "PB6");
+  EXPECT_EQ(audioPort->sda, "PB9");
+  EXPECT_EQ(audioPort->speedHz, 100000);
+  EXPECT_EQ(audioPort->pullUps, "ExternalPullUp");
+  EXPECT_FALSE(audioPort->software);
+
+  auto headerPort = rig->i2cPort("HeaderI2c");
+  ASSERT_TRUE(headerPort.has_value());
+  EXPECT_EQ(headerPort->controller, "I2C2");
+  EXPECT_EQ(headerPort->scl, "PB10");
+  EXPECT_EQ(headerPort->sda, "PB11");
+  EXPECT_EQ(headerPort->speedHz, 400000); // overridden by rig
+
+  auto swPort = rig->i2cPort("SwBus");
+  ASSERT_TRUE(swPort.has_value());
+  EXPECT_TRUE(swPort->software);
+  EXPECT_EQ(swPort->pullUps, "InternalPullUp");
+
+  // Verify integrated device, external device, and alias resolution.
+  auto dac = rig->i2cDevice("AudioDac");
+  ASSERT_TRUE(dac.has_value());
+  EXPECT_EQ(dac->port, "AudioI2c");
+  EXPECT_EQ(dac->address, 0x4A);
+  EXPECT_EQ(dac->resetPin, "PD4");
+
+  auto mainDac = rig->i2cDevice("MainDac");
+  ASSERT_TRUE(mainDac.has_value());
+  EXPECT_EQ(mainDac->aliases, "AudioDac");
+  EXPECT_EQ(mainDac->port, "AudioI2c");
+  EXPECT_EQ(mainDac->address, 0x4A);
+  EXPECT_EQ(mainDac->resetPin, "PD4");
+
+  auto sensor = rig->i2cDevice("EnvSensor");
+  ASSERT_TRUE(sensor.has_value());
+  EXPECT_EQ(sensor->port, "HeaderI2c");
+  EXPECT_EQ(sensor->address, 0x76);
+  EXPECT_EQ(sensor->irqPin, "PC2");
+
+  // Top-level rig i2cDevice passed via extraDevices + non-conflicting gpioPin.
+  I2cDeviceConfig extraOled;
+  extraOled.name = "ExtOled";
+  extraOled.port = "HeaderI2c";
+  extraOled.address = 0x3C;
+  extraOled.maxSpeedHz = 400000;
+
+  GpioPinConfig ledPin;
+  ledPin.name = "Status";
+  ledPin.label = "LED";
+  ledPin.mode = "PinOutput";
+
+  auto crossErrors = HardwareResolver::checkI2c(*rig, {extraOled}, {ledPin});
+  EXPECT_TRUE(crossErrors.empty())
+      << ::testing::PrintToString(messages(crossErrors));
+}
+
+TEST(HardwareResolver, I2cValidationAndConflictErrors) {
+  ScratchRoot project;
+  project.write("BadI2cRig.stride", R"(
+hardwareBoard BadI2cRig {
+    overlays: STM32F4Discovery
+    buses: [
+        i2cPort PortA {
+            controller: I2C1
+            scl: PB6
+            sda: PB9
+            speed: 400000
+            bogusKey: 1
+        },
+        i2cPort PortB {
+            controller: I2C1
+            scl: PA2
+            sda: PB9
+            speed: 100000
+        },
+        i2cPort PortC {
+            controller: USART1
+            scl: PB10
+            sda: PB11
+            speed: 100000
+        },
+        i2cPort PortD {
+            controller: I2C9
+            scl: PC0
+            sda: PC1
+            speed: 100000
+        }
+    ]
+    busDevices: [
+        i2cDevice SlowChip {
+            port: PortA
+            address: 0x4A
+            maxSpeed: 100000
+            resetPin: PD4
+        },
+        i2cDevice DupChip {
+            port: PortA
+            address: 0x4A
+        },
+        i2cDevice BadAddr {
+            port: PortA
+            address: 0x80
+        },
+        i2cDevice ReservedAddr {
+            port: PortA
+            address: 0x03
+        },
+        i2cDevice MissingPort {
+            port: NoSuchPort
+            address: 0x20
+        },
+        i2cDevice MissingAlias {
+            aliases: NoSuchDevice
+        }
+    ]
+}
+)");
+
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(project.path());
+  std::string error;
+
+  auto rig = resolver.resolve("STM32F4", "BadI2cRig", &error);
+  ASSERT_TRUE(rig.has_value()) << error;
+
+  auto errors = resolver.checkHardware(*rig);
+  EXPECT_TRUE(anyContains(errors, "i2cPort 'PortA' has no property 'bogusKey'"));
+  EXPECT_TRUE(anyContains(errors, "i2cPort 'PortB' uses controller 'I2C1'",
+                          "PortA"));
+  EXPECT_TRUE(anyContains(errors, "i2cPort 'PortB' scl pin 'PA2'", "console"));
+  EXPECT_TRUE(anyContains(errors, "i2cPort 'PortB' sda", "PortA"));
+  EXPECT_TRUE(anyContains(errors, "controller 'USART1' is a 'uart'"));
+  EXPECT_TRUE(anyContains(errors, "controller 'I2C9' is not a peripheral"));
+  EXPECT_TRUE(anyContains(errors, "SlowChip", "maxSpeed (100000 Hz)"));
+  EXPECT_TRUE(anyContains(errors, "DupChip", "SlowChip"));
+  EXPECT_TRUE(anyContains(errors, "BadAddr", "out of range"));
+  EXPECT_TRUE(anyContains(errors, "ReservedAddr", "reserved I2C address"));
+  EXPECT_TRUE(anyContains(errors, "MissingPort", "unknown i2cPort"));
+  EXPECT_TRUE(anyContains(errors, "MissingAlias", "unknown i2cDevice"));
+
+  // Check that ReservedAddr is a warning, not a hard error.
+  bool foundReservedWarning = false;
+  for (const auto &e : errors) {
+    if (e.message.find("ReservedAddr") != std::string::npos) {
+      foundReservedWarning = e.warning;
+    }
+  }
+  EXPECT_TRUE(foundReservedWarning);
+
+  // Check gpioPin conflict against i2cPort SDA/SCL and i2cDevice resetPin.
+  GpioPinConfig conflictScl;
+  conflictScl.name = "StealScl";
+  conflictScl.label = "PB6";
+  conflictScl.mode = "PinOutput";
+
+  GpioPinConfig conflictReset;
+  conflictReset.name = "StealReset";
+  conflictReset.label = "PD4";
+  conflictReset.mode = "PinOutput";
+
+  auto gpioConflicts =
+      HardwareResolver::checkI2c(*rig, {}, {conflictScl, conflictReset});
+  EXPECT_TRUE(anyContains(gpioConflicts, "gpioPin StealScl", "PortA"));
+  EXPECT_TRUE(anyContains(gpioConflicts, "gpioPin StealReset", "SlowChip"));
+}

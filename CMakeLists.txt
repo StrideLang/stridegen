@@ -23,6 +23,7 @@ set(STRIDEGEN_SRC
   src/passes/connectionanddependencyanalyzer.cpp
   src/passes/domainresolver.cpp
   src/passes/gpioconfigurator.cpp
+  src/passes/i2cconfigurator.cpp
   src/passes/platforminitializer.cpp
   src/passes/policyvariantresolver.cpp
   src/passes/rateandtyperesolver.cpp
