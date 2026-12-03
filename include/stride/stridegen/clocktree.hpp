@@ -37,7 +37,7 @@ namespace strd {
 struct ClockNode {
   std::string name; // Sysclk
   std::string kind; // oscillator, crystalInput, externalClock, pll, divider,
-                    // multiplier, mux
+                    // multiplier, mux, regulator
   std::vector<std::string> inputs;
   // Frequencies are exact fractions inside the evaluator (400 MHz / 7 is a
   // real clock); hz is rounded to the nearest Hz, and exact says whether it
@@ -60,9 +60,9 @@ struct ClockNode {
   std::optional<int64_t> accuracyPpm;
   // A PLL's phase-detector input, after refDivider (rounded).
   std::optional<int64_t> referenceHz;
-  // What its settings chose: a mux's input, and the factors it used
-  // (divide, refDivider, multiplier; a multiplier node's factor, 1 when its
-  // `when` doesn't hold).
+  // What its settings chose: a mux's input, a regulator's power level, and
+  // the factors it used (divide, refDivider, multiplier; a multiplier node's
+  // factor, 1 when its `when` doesn't hold; a regulator level's value).
   std::string selected;
   std::map<std::string, int64_t> factors;
   std::shared_ptr<DeclarationNode> declaration;
@@ -102,7 +102,10 @@ bool hasClockTree(const ResolvedHardware &hw);
 // every peripheral's clock names a node. Then fails on a setting outside its
 // node's limits, a frequency outside a node's min/max, a setting for no node
 // or with a key its node's kind doesn't take, a loop, and a core clock that
-// has no clock or is not a whole number of Hz.
+// has no clock or is not a whole number of Hz. Last, it picks each
+// regulator's power level: the one its clockSetting names, else the lowest
+// whose ratings (clockRating { level: }) hold for every node, and fails,
+// naming the node that rules out each level, when none does.
 ClockTreeResult evaluateClockTree(const ResolvedHardware &hw);
 
 // The core clock every backend and pass uses (F_CPU, PlatformClockFrequency,
@@ -174,6 +177,10 @@ struct ClockStartPlan {
 // with a register is written. Nothing switches to a clock before the steps
 // that start it. Wait states and other preparation for a clock
 // (setWaitStates, whenFaster) come before any step that changes that clock.
+// Every regulator's level is entered (setPowerLevel, or an sdkDefine for an
+// SDK that sets it), before any step that changes a clock whose ratings
+// depend on the level, and a level's finish steps are taken
+// (finishPowerLevel), after setPowerLevel.
 ClockStartPlan planClockStart(const ResolvedHardware &hw,
                               const ClockTreeResult &tree);
 

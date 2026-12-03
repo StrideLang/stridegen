@@ -217,8 +217,38 @@ const std::map<std::string, std::set<std::string>> &settingKeys() {
       {"divider", {"enable", "divide"}},
       {"multiplier", {"enable"}},
       {"pll", {"enable", "refDivider", "multiplier"}},
+      {"regulator", {"level"}},
   };
   return keys;
+}
+
+// The power level a clockRating or waitStateTable is for, "" when it holds
+// at every level.
+std::string levelOf(const std::shared_ptr<DeclarationNode> &entry) {
+  return entry ? ASTQuery::valueText(entry->getPropertyValue("level"))
+               : std::string();
+}
+
+// A regulator's levels, lowest first.
+std::vector<std::shared_ptr<DeclarationNode>> levelsOf(const ClockNode &node) {
+  std::vector<std::shared_ptr<DeclarationNode>> levels;
+  for (const auto &item :
+       listItems(node.declaration->getPropertyValue("levels"))) {
+    if (auto level = asDeclaration(item)) {
+      levels.push_back(level);
+    }
+  }
+  return levels;
+}
+
+std::shared_ptr<DeclarationNode> levelNamed(const ClockNode &node,
+                                            const std::string &name) {
+  for (const auto &level : levelsOf(node)) {
+    if (level->getName() == name) {
+      return level;
+    }
+  }
+  return nullptr;
 }
 
 // The clockField properties of each kind of node.
@@ -266,6 +296,11 @@ forSupply(const std::vector<ASTNode> &entries,
     if (!entry) {
       continue;
     }
+    auto from = intOf(entry->getPropertyValue("from"));
+    auto to = intOf(entry->getPropertyValue("to"));
+    if (!from && !to) {
+      return entry; // at every voltage
+    }
     rail = ASTQuery::valueText(entry->getPropertyValue("supply"));
     if (rail.empty()) {
       rail = "vdd";
@@ -277,8 +312,6 @@ forSupply(const std::vector<ASTNode> &entries,
               ": <mV> }";
       return nullptr;
     }
-    auto from = intOf(entry->getPropertyValue("from"));
-    auto to = intOf(entry->getPropertyValue("to"));
     low = std::min(low.value_or(from.value_or(0)), from.value_or(0));
     high = std::max(high.value_or(to.value_or(0)), to.value_or(INT64_MAX));
     if ((!from || it->second >= *from) && (!to || it->second <= *to)) {
@@ -318,7 +351,7 @@ public:
         return false;
       }
     }
-    return core();
+    return chooseLevels() && core();
   }
 
 private:
@@ -343,7 +376,24 @@ private:
       if (!settingKeys().count(node.kind)) {
         return fail("clockTree node " + node.name + " is a '" + node.kind +
                     "'; a node is an oscillator, crystalInput, externalClock, "
-                    "pll, divider, multiplier or mux");
+                    "pll, divider, multiplier, mux or regulator");
+      }
+      if (node.kind == "regulator") {
+        const auto levels = levelsOf(node);
+        if (levels.empty()) {
+          return fail("regulator " + node.name +
+                      " has no levels: levels: [powerLevel <Name> { value: }, "
+                      "...], lowest first");
+        }
+        for (const auto &level : levels) {
+          auto [it, added] =
+              m_levelOwner.emplace(level->getName(), node.name);
+          if (!added) {
+            return fail("the power level " + level->getName() +
+                        " is in both " + it->second + " and " + node.name +
+                        "; give each level its own name");
+          }
+        }
       }
       if (node.kind == "mux") {
         node.inputs = nameList(decl->getPropertyValue("inputs"));
@@ -446,6 +496,26 @@ private:
           }
         }
         add(fieldOf(select), node.name + "'s selectField");
+      }
+      if (node.kind == "regulator") {
+        const auto select = fieldOf(decl->getPropertyValue("selectField"));
+        if (select && select->width <= 0) {
+          return fail(node.name + "'s selectField needs register:, shift: "
+                                  "and width:");
+        }
+        for (const auto &level : levelsOf(node)) {
+          const auto code = intOf(level->getPropertyValue("value"));
+          if (select && !code) {
+            return fail(node.name + "'s level " + level->getName() +
+                        " has no value to write to its selectField");
+          }
+          if (select && !select->fits(*code)) {
+            return fail(node.name + "'s selectField (" + select->describe() +
+                        ") can't hold the value " + std::to_string(*code) +
+                        " for " + level->getName());
+          }
+        }
+        add(select, node.name + "'s selectField");
       }
       add(bitOf(decl->getPropertyValue("enableBit")),
           node.name + "'s enableBit");
@@ -616,23 +686,51 @@ private:
   // node itself.
   bool range(const ASTNode &record, const Rate &rate, const std::string &what,
              const std::string &note = "") {
+    const std::string message = exceeds(record, rate, what, note);
+    return message.empty() || fail(message);
+  }
+
+  // What is wrong with a frequency against { min: max: }, "" when nothing.
+  static std::string exceeds(const ASTNode &record, const Rate &rate,
+                             const std::string &what, const std::string &note) {
     auto min = intOf(valueOf(record, "min"));
     auto max = intOf(valueOf(record, "max"));
     if (max && rate.above(*max)) {
-      return fail(what + " is " + hz(rate) + ", above its max of " + hz(*max) +
-                  note);
+      return what + " is " + hz(rate) + ", above its max of " + hz(*max) + note;
     }
     if (min && rate.below(*min)) {
-      return fail(what + " is " + hz(rate) + ", below its min of " + hz(*min) +
-                  note);
+      return what + " is " + hz(rate) + ", below its min of " + hz(*min) + note;
     }
-    return true;
+    return "";
+  }
+
+  // The node's ratings for one power level (clockRating { level: }), or for
+  // none ("") when level is empty.
+  static std::vector<ASTNode> ratingsAt(const ClockNode &node,
+                                        const std::string &level) {
+    std::vector<ASTNode> out;
+    for (const auto &item :
+         listItems(node.declaration->getPropertyValue("ratings"))) {
+      if (levelOf(asDeclaration(item)) == level) {
+        out.push_back(item);
+      }
+    }
+    return out;
   }
 
   // The node's ratings that depend on the supply (clockRating { supply: from:
   // to: min: max: }): the one for the board's voltage applies as well.
+  // Ratings for a power level are checked when the level is chosen.
   bool rated(const ClockNode &node, const Rate &rate) {
-    const auto ratings = listItems(node.declaration->getPropertyValue("ratings"));
+    for (const auto &item :
+         listItems(node.declaration->getPropertyValue("ratings"))) {
+      const std::string level = levelOf(asDeclaration(item));
+      if (!level.empty() && !m_levelOwner.count(level)) {
+        return fail(node.name + "'s clockRating names the power level " +
+                    level + ", which no regulator of clockTree has");
+      }
+    }
+    const auto ratings = ratingsAt(node, "");
     if (ratings.empty()) {
       return true;
     }
@@ -705,6 +803,10 @@ private:
     }
     const auto &decl = node.declaration;
     bool failed = false;
+    if (node.kind == "regulator") {
+      node.why = node.name + " is a regulator, not a clock";
+      return true;
+    }
     if (node.kind == "oscillator") {
       auto f = intOf(decl->getPropertyValue("frequency"));
       if (!f || *f <= 0) {
@@ -802,6 +904,78 @@ private:
     return !failed;
   }
 
+  // Each regulator's level: the one a clockSetting names, else the lowest
+  // whose ratings hold for every node with a clock.
+  bool chooseLevels() {
+    for (auto &reg : m_result.nodes) {
+      if (reg.kind != "regulator") {
+        continue;
+      }
+      const auto levels = levelsOf(reg);
+      const std::string forced = ASTQuery::valueText(setting(reg, "level"));
+      if (!forced.empty() && !levelNamed(reg, forced)) {
+        std::vector<std::string> names;
+        for (const auto &level : levels) {
+          names.push_back(level->getName());
+        }
+        return fail("clockSetting " + reg.name + " names the level " + forced +
+                    ", which " + reg.name + " doesn't have (" + joined(names) +
+                    ")");
+      }
+      std::vector<std::string> reasons;
+      for (const auto &level : levels) {
+        if (!forced.empty() && level->getName() != forced) {
+          continue;
+        }
+        const std::string why = ruledOut(level->getName());
+        if (why.empty()) {
+          reg.selected = level->getName();
+          if (auto code = intOf(level->getPropertyValue("value"))) {
+            reg.factors["value"] = *code;
+          }
+          break;
+        }
+        reasons.push_back(level->getName() + ": " + why);
+      }
+      if (reg.selected.empty()) {
+        std::string list;
+        for (const auto &reason : reasons) {
+          list += (list.empty() ? "" : "; ") + reason;
+        }
+        return fail(forced.empty()
+                        ? "no power level of " + reg.name +
+                              " runs these clocks (" + list + ")"
+                        : "clockSetting " + reg.name + " { level: " + forced +
+                              " } can't run these clocks (" + list + ")");
+      }
+    }
+    return true;
+  }
+
+  // Why a power level can't run the clocks: the first node whose ratings
+  // for that level don't hold. "" when they all do.
+  std::string ruledOut(const std::string &level) {
+    for (size_t i = 0; i < m_result.nodes.size(); ++i) {
+      const ClockNode &node = m_result.nodes[i];
+      const auto entries = ratingsAt(node, level);
+      if (!m_rates[i] || entries.empty()) {
+        continue;
+      }
+      std::string note, error;
+      auto rating = forSupply(entries, m_supplies,
+                              node.name + " at " + level, note, error);
+      if (!rating) {
+        return error;
+      }
+      const std::string message =
+          exceeds(rating, *m_rates[i], node.name, " at " + level + note);
+      if (!message.empty()) {
+        return message;
+      }
+    }
+    return "";
+  }
+
   bool core() {
     m_result.coreClock = ASTQuery::valueText(m_hw.property("coreClock"));
     if (m_result.coreClock.empty()) {
@@ -838,6 +1012,7 @@ private:
   std::vector<std::optional<Rate>> m_rates;
   std::map<std::string, std::shared_ptr<DeclarationNode>> m_settings;
   std::map<std::string, int64_t> m_supplies;
+  std::map<std::string, std::string> m_levelOwner; // level -> regulator
 };
 
 // Turns a clockSequence into register operations.
@@ -1013,8 +1188,9 @@ private:
   bool checkOrder(const std::vector<ASTNode> &steps) {
     std::vector<std::shared_ptr<DeclarationNode>> flat;
     flatten(steps, flat);
-    std::map<std::string, size_t> started, written;
-    std::vector<std::pair<size_t, std::string>> changes;
+    std::map<std::string, size_t> started, written, entered, finished;
+    std::vector<std::pair<size_t, std::string>> changes, starts;
+    std::vector<size_t> levelSteps;
     for (size_t i = 0; i < flat.size(); ++i) {
       const auto &step = flat[i];
       const std::string &type = step->getEntityType();
@@ -1043,6 +1219,53 @@ private:
         // A library starts this node and sets it.
         started.emplace(target, i);
         written.emplace(target, i);
+      } else if (type == "setPowerLevel" || type == "finishPowerLevel") {
+        levelSteps.push_back(i);
+        (type == "setPowerLevel" ? entered : finished).emplace(target, i);
+      }
+      if (type == "startClock" || type == "configurePll") {
+        starts.push_back({i, target});
+        for (const auto &name : nameList(step->getPropertyValue("with"))) {
+          starts.push_back({i, name});
+        }
+      }
+    }
+
+    // Every regulator's level is entered, its finish steps taken after.
+    for (const auto &n : m_tree.nodes) {
+      if (n.kind != "regulator") {
+        continue;
+      }
+      auto level = levelNamed(n, n.selected);
+      const bool sdk = written.count(n.name) > 0;
+      auto set = entered.find(n.name);
+      if (set == entered.end() && !sdk) {
+        return fail(n.name + " has power levels but no step enters one: add "
+                             "setPowerLevel { node: " + n.name +
+                    " } to clockSequence");
+      }
+      auto finish = finished.find(n.name);
+      if (level && !listItems(level->getPropertyValue("finish")).empty() &&
+          finish == finished.end()) {
+        return fail(n.name + "'s level " + n.selected +
+                    " has finish steps but no step takes them: add "
+                    "finishPowerLevel { node: " + n.name +
+                    " } to clockSequence");
+      }
+      if (finish != finished.end() && set != entered.end() &&
+          finish->second < set->second) {
+        return fail("finishPowerLevel " + n.name + " comes before "
+                    "setPowerLevel " + n.name + "; move it after");
+      }
+    }
+    // The nodes whose ratings depend on a level.
+    std::set<std::string> levelRated;
+    for (const auto &n : m_tree.nodes) {
+      for (const auto &item :
+           listItems(n.declaration->getPropertyValue("ratings"))) {
+        if (!levelOf(asDeclaration(item)).empty()) {
+          levelRated.insert(n.name);
+        }
       }
     }
 
@@ -1130,6 +1353,32 @@ private:
         }
       }
     }
+
+    // A power level is entered before any step changes a clock its ratings
+    // limit: a divider or mux on the path to a rated node, or a rated node
+    // itself started.
+    std::set<std::string> feedRated;
+    for (const auto &name : levelRated) {
+      path(name, feedRated);
+    }
+    for (size_t i : levelSteps) {
+      for (const auto &[at, name] : changes) {
+        if (at < i && feedRated.count(name)) {
+          return fail(describe(flat[i]) + " comes after " + describe(flat[at]) +
+                      ", which changes " + name +
+                      "; enter the power level before the clocks it limits "
+                      "change");
+        }
+      }
+      for (const auto &[at, name] : starts) {
+        if (at < i && levelRated.count(name)) {
+          return fail(describe(flat[i]) + " comes after " + describe(flat[at]) +
+                      ", which starts " + name +
+                      "; enter the power level before the clocks it limits "
+                      "change");
+        }
+      }
+    }
     return true;
   }
 
@@ -1153,6 +1402,25 @@ private:
   }
 
   bool used(const ClockNode &n) const { return m_used.count(n.name) > 0; }
+
+  // Whether a regulator of the tree has this level, and whether it is the
+  // one chosen.
+  bool isLevel(const std::string &level) const {
+    for (const auto &n : m_tree.nodes) {
+      if (n.kind == "regulator" && levelNamed(n, level)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  bool chosen(const std::string &level) const {
+    for (const auto &n : m_tree.nodes) {
+      if (n.kind == "regulator" && n.selected == level) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   // A factor's code in its field.
   bool factorCode(const ClockNode &n, const std::string &key,
@@ -1347,14 +1615,33 @@ private:
       // its own upTo.
       std::vector<int64_t> upTo = intList(step->getPropertyValue("upTo"));
       std::string note;
-      const auto tables = listItems(step->getPropertyValue("tables"));
+      // Tables for a power level apply only at that level.
+      std::vector<ASTNode> tables;
+      std::string atLevel;
+      for (const auto &item : listItems(step->getPropertyValue("tables"))) {
+        const std::string level = levelOf(asDeclaration(item));
+        if (!level.empty() && !isLevel(level)) {
+          return fail("setWaitStates' waitStateTable names the power level " +
+                      level + ", which no regulator of clockTree has");
+        }
+        if (level.empty() || chosen(level)) {
+          tables.push_back(item);
+          atLevel = level.empty() ? atLevel : " at " + level;
+        }
+      }
+      if (tables.empty() && !listItems(step->getPropertyValue("tables")).empty()) {
+        return fail("setWaitStates for " + n->name +
+                    " has no waitStateTable for the chosen power level");
+      }
       if (!tables.empty()) {
         std::string error;
         auto table = forSupply(tables, suppliesOf(m_hw),
-                               "setWaitStates for " + n->name, note, error);
+                               "setWaitStates for " + n->name + atLevel, note,
+                               error);
         if (!table) {
           return fail(error);
         }
+        note = (levelOf(table).empty() ? "" : " at " + levelOf(table)) + note;
         upTo = intList(table->getPropertyValue("upTo"));
       }
       auto it = std::find_if(upTo.begin(), upTo.end(),
@@ -1413,21 +1700,28 @@ private:
     if (type == "sdkDefine") {
       const std::string name =
           ASTQuery::valueText(step->getPropertyValue("name"));
+      if (auto value = intOf(step->getPropertyValue("value"))) {
+        if (name.empty()) {
+          return fail("sdkDefine needs a name");
+        }
+        m_plan.definitions.push_back({name, *value, "fixed"});
+        return true;
+      }
       const ClockNode *n = node(step, "node",
                                 {"oscillator", "crystalInput", "externalClock", "pll",
-                                 "divider", "multiplier", "mux"});
+                                 "divider", "multiplier", "mux", "regulator"});
       if (!n) {
         return false;
       }
       if (name.empty()) {
         return fail("sdkDefine for " + n->name + " needs a name");
       }
-      if (!n->hz) {
+      const std::string factor =
+          ASTQuery::valueText(step->getPropertyValue("factor"));
+      if (!n->hz && factor.empty()) {
         return fail("sdkDefine " + name + ": " + n->name +
                     " has no clock: " + n->why);
       }
-      const std::string factor =
-          ASTQuery::valueText(step->getPropertyValue("factor"));
       if (factor.empty()) {
         if (!n->exact) {
           return fail("sdkDefine " + name + ": " + n->name + " is not a "
@@ -1443,6 +1737,31 @@ private:
         }
         m_plan.definitions.push_back(
             {name, it->second, n->name + "'s " + factor});
+      }
+      return true;
+    }
+    if (type == "setPowerLevel" || type == "finishPowerLevel") {
+      const ClockNode *n = node(step, "node", {"regulator"});
+      if (!n) {
+        return false;
+      }
+      auto level = levelNamed(*n, n->selected);
+      if (!level) {
+        return fail(type + " " + n->name + ": no level was chosen");
+      }
+      if (type == "setPowerLevel") {
+        auto f = fieldOf(n->declaration->getPropertyValue("selectField"));
+        auto code = n->factors.find("value");
+        if (f && code != n->factors.end()) {
+          modify(f->address, f->mask(), uint64_t(code->second) << f->shift,
+                 n->name + ": " + n->selected);
+        }
+      }
+      const char *key = type == "setPowerLevel" ? "steps" : "finish";
+      for (const auto &inner : listItems(level->getPropertyValue(key))) {
+        if (!run(inner)) {
+          return false;
+        }
       }
       return true;
     }
@@ -1465,8 +1784,9 @@ private:
     }
     return fail("clockSequence has a step '" + type +
                 "' it doesn't know (startClock, configurePll, setDividers, "
-                "selectInput, setWaitStates, enableClockGate, writeRegister, "
-                "waitRegister, whenFaster, sdkDefine)");
+                "selectInput, setWaitStates, setPowerLevel, finishPowerLevel, "
+                "enableClockGate, writeRegister, waitRegister, whenFaster, "
+                "sdkDefine)");
   }
 
   const ResolvedHardware &m_hw;

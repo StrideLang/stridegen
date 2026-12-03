@@ -356,12 +356,13 @@ TEST(ClockTree, Stm32SequencesMatchTheOldRuntime) {
   HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
   std::string error;
 
-  // STM32F4: PWR's clock, VOS scale 1, the PLL (HSI / 16 * 336, P 2, Q 7),
+  // STM32F4: PWR's clock, VOS scale 1 (PWR_CR bit 14), the PLL (HSI / 16 *
+  // 336, P 2, Q 7),
   // 5 wait states with PRFTEN | ICEN | DCEN, AHB 1, APB1 4, APB2 2, SYSCLK
   // from the PLL. HSE is fitted but unused, so it is never started.
   const std::vector<Op> f4 = {
       M(0x40023840, 0, 0x10000000),          W(0x40023840, 0x10000000, 0x10000000),
-      M(0x40007000, 0xC000, 0x4000),
+      M(0x40007000, 0x4000, 0x4000),
       M(0x40023800, 0x01000000, 0),          W(0x40023800, 0x02000000, 0),
       M(0x40023804, 0x0F437FFF, 0x07005410),
       M(0x40023800, 0, 0x01000000),          W(0x40023800, 0x02000000, 0x02000000),
@@ -370,12 +371,15 @@ TEST(ClockTree, Stm32SequencesMatchTheOldRuntime) {
       M(0x40023808, 0x3, 0x2),               W(0x40023808, 0xC, 0x8)};
   EXPECT_EQ(operations(resolver, "STM32F4Discovery", error), f4) << error;
 
-  // STM32G0: wait states first (2, PRFTEN | ICEN), then the PLL with P and
-  // Q off and R on at 2, HSISYS, AHB and APB at 1, SYSCLK from PLLRCLK. The
-  // board's HSE signal may not be wired, and nothing waits for it. Then the
-  // peripherals' kernel clocks, all PCLK as at reset, in one RCC_CCIPR write.
+  // STM32G0: PWR's clock, wait states (2, PRFTEN | ICEN), range 1 (VOS 01)
+  // and its VOSF wait, then the PLL with P and Q off and R on at 2, HSISYS,
+  // AHB and APB at 1, SYSCLK from PLLRCLK. The board's HSE signal may not be
+  // wired, and nothing waits for it. Then the peripherals' kernel clocks,
+  // all PCLK as at reset, in one RCC_CCIPR write.
   const std::vector<Op> g0 = {
+      M(0x4002103C, 0, 0x10000000),          W(0x4002103C, 0x10000000, 0x10000000),
       M(0x40022000, 0x307, 0x302),           W(0x40022000, 0x7, 0x2),
+      M(0x40007000, 0x600, 0x200),           W(0x40007014, 0x400, 0),
       M(0x40021000, 0x01000000, 0),          W(0x40021000, 0x02000000, 0),
       M(0x4002100C, 0xF1017F73, 0x30000802),
       M(0x40021000, 0, 0x01000000),          W(0x40021000, 0x02000000, 0x02000000),
@@ -386,7 +390,7 @@ TEST(ClockTree, Stm32SequencesMatchTheOldRuntime) {
   EXPECT_EQ(operations(resolver, "NucleoG0B1RE", error), g0) << error;
 
   // STM32F7 at 216 MHz: VOS scale 1 (0xC000), N 432 and Q 9, over-drive
-  // (above 180 MHz), 7 wait states with PRFTEN | ARTEN.
+  // (the level above 180 MHz), 7 wait states with PRFTEN | ARTEN.
   auto f7 = operations(resolver, "STM32F746GDiscovery", error);
   ASSERT_FALSE(f7.empty()) << error;
   EXPECT_TRUE(contains(f7, M(0x40007000, 0xC000, 0xC000)));
@@ -455,6 +459,7 @@ TEST(ClockTree, TreeDataIsChecked) {
     clockTree: [
         mux Sysclk { max: 200000000 },
         divider Hclk { max: 200000000 },
+        regulator Vos { levels: [powerLevel Faster { value: 1 }] },
         divider Pclk1 { max: 50000000 },
         divider Pclk2 { max: 100000000 }
     ]
@@ -613,7 +618,9 @@ TEST(ClockTree, PicoClocksGoToTheSdk) {
       {"PLL_SYS_POSTDIV2", 2},        {"SYS_CLK_HZ", 125000000},
       {"PLL_USB_REFDIV", 1},          {"PLL_USB_VCO_FREQ_HZ", 1200000000},
       {"PLL_USB_POSTDIV1", 5},        {"PLL_USB_POSTDIV2", 5},
-      {"USB_CLK_HZ", 48000000}};
+      {"USB_CLK_HZ", 48000000},
+      {"SYS_CLK_VREG_VOLTAGE_AUTO_ADJUST", 1},
+      {"SYS_CLK_VREG_VOLTAGE_MIN", 11}};
   EXPECT_EQ(definitions("RaspberryPiPico"), pico);
   auto pico2 = definitions("RaspberryPiPico2");
   EXPECT_EQ(pico2["SYS_CLK_HZ"], 150000000);
@@ -1092,4 +1099,269 @@ TEST(ClockTree, UartsNeedAClockForTheirBaudRate) {
   ASSERT_TRUE(pico.ok) << pico.error;
   EXPECT_EQ(pico.node, "ClkPeri");
   EXPECT_EQ(pico.hz, 150000000);
+}
+
+namespace {
+
+// A made-up chip with a regulator of two levels: Low runs SYSCLK up to 16
+// MHz, High up to 64 MHz. High waits for the regulator after its value, and
+// finishes once the PLL runs.
+const char *kLevelChip = R"(
+import ClockTree
+device LevelChip {
+    overlays: CortexM4
+    coreClock: Sysclk
+    clockTree: [
+        oscillator Rc { frequency: 8000000 },
+        pll Pll {
+            input: Rc
+            multiplier: clockField { min: 2 max: 15 register: 0x1004 shift: 0 width: 4 }
+            enableBit: { register: 0x1000 bit: 8 }
+            readyBit: { register: 0x1000 bit: 9 }
+        },
+        mux Sysclk {
+            inputs: [Rc, Pll]
+            selectField: clockField { register: 0x1008 shift: 0 width: 1 encode: [0, 1] }
+            ratings: [clockRating { level: Low max: 16000000 }, clockRating { level: High max: 64000000 }]
+        },
+        regulator Core {
+            selectField: clockField { register: 0x3000 shift: 4 width: 2 }
+            levels: [
+                powerLevel Low { value: 1 },
+                powerLevel High {
+                    value: 2
+                    steps: [waitRegister { register: 0x3004 mask: 0x1 value: 0x1 }]
+                    finish: [writeRegister { register: 0x3000 mask: 0x100 value: 0x100 }]
+                }
+            ]
+        }
+    ]
+    clockSettings: [clockSetting Pll { multiplier: 4 }, clockSetting Sysclk { select: Pll }]
+}
+)";
+
+// Its sequence. A board's clockSequence merges with its device's, so the
+// device has none and each rig gives its own.
+const char *kLevelSequence =
+    "clockSequence: [setPowerLevel { node: Core }, configurePll { node: Pll "
+    "}, finishPowerLevel { node: Core }, selectInput { node: Sysclk }]\n";
+
+std::string levelOf(const HardwareResolver &resolver, const std::string &name,
+                    const std::string &regulator) {
+  auto tree = evaluate(resolver, name);
+  EXPECT_TRUE(tree.ok) << name << ": " << tree.error;
+  const ClockNode *n = tree.node(regulator);
+  return n ? n->selected : std::string();
+}
+
+} // namespace
+
+// The build picks the lowest power level whose ratings hold for every clock,
+// enters it before the clocks it limits change, and finishes it where the
+// sequence says.
+TEST(ClockTree, PowerLevelsComeFromTheClocks) {
+  Rigs rigs;
+  rigs.file("LevelChip", kLevelChip);
+  const std::string seq = kLevelSequence;
+  rigs.add("LevelGood", "LevelChip", seq);
+  rigs.add("SlowLevel", "LevelChip",
+           seq + "clockSettings: [clockSetting Sysclk { select: Rc }]");
+  rigs.add("ForcedLevel", "LevelChip",
+           seq + "clockSettings: [clockSetting Sysclk { select: Rc }, "
+                 "clockSetting Core { level: High }]");
+  rigs.add("TooFastLevel", "LevelChip",
+           seq + "clockSettings: [clockSetting Pll { multiplier: 10 }]");
+  rigs.add("ForcedLow", "LevelChip",
+           seq + "clockSettings: [clockSetting Core { level: Low }]");
+  rigs.add("NoSuchLevel", "LevelChip",
+           seq + "clockSettings: [clockSetting Core { level: Turbo }]");
+  rigs.add("BadRatingLevel", "LevelChip",
+           seq + "clockTree: [mux Sysclk { ratings: [clockRating { level: "
+                 "Turbo max: 1 }] }]");
+  rigs.add("LateLevel", "LevelChip",
+           "clockSequence: [configurePll { node: Pll }, selectInput { node: "
+           "Sysclk }, setPowerLevel { node: Core }, finishPowerLevel { node: "
+           "Core }]");
+  rigs.add("NoLevel", "LevelChip",
+           "clockSequence: [configurePll { node: Pll }, selectInput { node: "
+           "Sysclk }]");
+  rigs.add("NoFinish", "LevelChip",
+           "clockSequence: [setPowerLevel { node: Core }, configurePll { "
+           "node: Pll }, selectInput { node: Sysclk }]");
+  rigs.add("FinishFirst", "LevelChip",
+           "clockSequence: [finishPowerLevel { node: Core }, setPowerLevel { "
+           "node: Core }, configurePll { node: Pll }, selectInput { node: "
+           "Sysclk }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+  std::string error;
+
+  // 8 MHz * 4 = 32 MHz: High. Its value, its wait, the PLL, its finish, the
+  // switch.
+  EXPECT_EQ(levelOf(resolver, "LevelGood", "Core"), "High");
+  const std::vector<Op> high = {
+      M(0x3000, 0x30, 0x20),   W(0x3004, 0x1, 0x1),
+      M(0x1000, 0x100, 0),     W(0x1000, 0x200, 0),
+      M(0x1004, 0xF, 0x4),
+      M(0x1000, 0, 0x100),     W(0x1000, 0x200, 0x200),
+      M(0x3000, 0x100, 0x100),
+      M(0x1008, 0x1, 0x1)};
+  EXPECT_EQ(operations(resolver, "LevelGood", error), high) << error;
+  // 8 MHz from Rc: Low, which has no steps; the unused PLL is not started.
+  EXPECT_EQ(levelOf(resolver, "SlowLevel", "Core"), "Low");
+  const std::vector<Op> low = {M(0x3000, 0x30, 0x10), M(0x1008, 0x1, 0)};
+  EXPECT_EQ(operations(resolver, "SlowLevel", error), low) << error;
+  // A clockSetting picks a level that isn't the lowest.
+  EXPECT_EQ(levelOf(resolver, "ForcedLevel", "Core"), "High");
+
+  auto expectError = [&](const std::string &name, const std::string &text) {
+    std::string message;
+    auto ops = operations(resolver, name, message);
+    EXPECT_TRUE(ops.empty()) << name;
+    EXPECT_NE(message.find(text), std::string::npos) << name << ": " << message;
+  };
+  expectError("TooFastLevel",
+              "TooFastLevel: no power level of Core runs these clocks (Low: "
+              "Sysclk is 80 MHz, above its max of 16 MHz at Low; High: "
+              "Sysclk is 80 MHz, above its max of 64 MHz at High)");
+  expectError("ForcedLow", "clockSetting Core { level: Low } can't run these "
+                           "clocks (Low: Sysclk is 32 MHz, above its max of "
+                           "16 MHz at Low)");
+  expectError("NoSuchLevel", "clockSetting Core names the level Turbo, which "
+                             "Core doesn't have (Low, High)");
+  expectError("BadRatingLevel", "Sysclk's clockRating names the power level "
+                                "Turbo, which no regulator of clockTree has");
+  expectError("LateLevel", "setPowerLevel Core comes after selectInput "
+                           "Sysclk, which changes Sysclk; enter the power "
+                           "level before the clocks it limits change");
+  expectError("NoLevel", "Core has power levels but no step enters one: add "
+                         "setPowerLevel { node: Core } to clockSequence");
+  expectError("NoFinish", "Core's level High has finish steps but no step "
+                          "takes them: add finishPowerLevel { node: Core } "
+                          "to clockSequence");
+  expectError("FinishFirst", "finishPowerLevel Core comes before "
+                             "setPowerLevel Core; move it after");
+}
+
+// STM32 voltage scaling, write for write against the reference manuals.
+TEST(ClockTree, Stm32PowerLevels) {
+  Rigs rigs;
+  // F7: 16 MHz / 16 * 336 / 2 = 168 MHz; * 288 = 144 MHz.
+  rigs.add("F7at168", "STM32F746GDiscovery",
+           "clockSettings: [clockSetting MainPll { multiplier: 336 }]");
+  rigs.add("F7at144", "STM32F746GDiscovery",
+           "clockSettings: [clockSetting MainPll { multiplier: 288 }]");
+  rigs.add("F7at1v9", "STM32F746GDiscovery", "supplies: { vdd: 1900 }");
+  rigs.add("F7Scale1", "STM32F746GDiscovery",
+           "clockSettings: [clockSetting Vos { level: Scale1 }]");
+  rigs.add("F4at144", "STM32F4Discovery",
+           "clockSettings: [clockSetting MainPll { multiplier: 288 }]");
+  // G0 from HSI16 with the PLL off: range 2.
+  rigs.add("G0at16", "NucleoG0B1RE",
+           "clockSettings: [clockSetting Sysclk { select: Hsisys }, "
+           "clockSetting MainPll { enable: off }]");
+  // With the PLL on but unused, its 64 MHz R output rules range 2 out.
+  rigs.add("G0PllOn", "NucleoG0B1RE",
+           "clockSettings: [clockSetting Sysclk { select: Hsisys }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+  std::string error;
+
+  EXPECT_EQ(levelOf(resolver, "STM32F746GDiscovery", "Vos"), "OverDrive");
+  EXPECT_EQ(levelOf(resolver, "F7at168", "Vos"), "Scale2");
+  EXPECT_EQ(levelOf(resolver, "F7at144", "Vos"), "Scale3");
+  EXPECT_EQ(levelOf(resolver, "STM32F4Discovery", "Vos"), "Scale1");
+  EXPECT_EQ(levelOf(resolver, "F4at144", "Vos"), "Scale2");
+  EXPECT_EQ(levelOf(resolver, "NucleoG0B1RE", "Vos"), "Range1");
+  EXPECT_EQ(levelOf(resolver, "G0at16", "Vos"), "Range2");
+  EXPECT_EQ(levelOf(resolver, "G0PllOn", "Vos"), "Range1");
+
+  // F7 at 168 MHz (RM0385 5.3): PWR's clock, VOS scale 2 (0x8000) while the
+  // PLL is off, the PLL (N 336, Q 9), no over-drive, 5 wait states, the
+  // prescalers, the switch.
+  const std::vector<Op> f7at168 = {
+      M(0x40023840, 0, 0x10000000),  W(0x40023840, 0x10000000, 0x10000000),
+      M(0x40007000, 0xC000, 0x8000),
+      M(0x40023800, 0x01000000, 0),  W(0x40023800, 0x02000000, 0),
+      M(0x40023804, 0x0F437FFF, 0x09005410),
+      M(0x40023800, 0, 0x01000000),  W(0x40023800, 0x02000000, 0x02000000),
+      M(0x40023C00, 0x30F, 0x305),   W(0x40023C00, 0xF, 0x5),
+      M(0x40023808, 0xFCF0, 0x9400),
+      M(0x40023808, 0x3, 0x2),       W(0x40023808, 0xC, 0x8)};
+  EXPECT_EQ(operations(resolver, "F7at168", error), f7at168) << error;
+  // At 144 MHz, scale 3 (0x4000), 4 wait states.
+  auto f7at144 = operations(resolver, "F7at144", error);
+  EXPECT_TRUE(contains(f7at144, M(0x40007000, 0xC000, 0x4000))) << error;
+  EXPECT_TRUE(contains(f7at144, M(0x40023C00, 0x30F, 0x304)));
+  EXPECT_FALSE(contains(f7at144, M(0x40007000, 0x10000, 0x10000)));
+  // F4 at 144 MHz: scale 2 (VOS 0).
+  auto f4at144 = operations(resolver, "F4at144", error);
+  EXPECT_TRUE(contains(f4at144, M(0x40007000, 0x4000, 0))) << error;
+
+  // G0 at 16 MHz in range 2 (RM0444 4.1.4: wait states, then VOS 10): one
+  // wait state (range 2: 0 up to 8 MHz), no PLL, SYSCLK from HSISYS.
+  const std::vector<Op> g0at16 = {
+      M(0x4002103C, 0, 0x10000000),  W(0x4002103C, 0x10000000, 0x10000000),
+      M(0x40022000, 0x307, 0x301),   W(0x40022000, 0x7, 0x1),
+      M(0x40007000, 0x600, 0x400),
+      M(0x40021000, 0x3800, 0),
+      M(0x40021008, 0x7F00, 0),
+      M(0x40021008, 0x7, 0x0),       W(0x40021008, 0x38, 0x0),
+      M(0x40021054, 0x3F3F, 0)};
+  EXPECT_EQ(operations(resolver, "G0at16", error), g0at16) << error;
+
+  auto expectError = [&](const std::string &name, const std::string &text) {
+    std::string message;
+    auto ops = operations(resolver, name, message);
+    EXPECT_TRUE(ops.empty()) << name;
+    EXPECT_NE(message.find(text), std::string::npos) << name << ": " << message;
+  };
+  // Over-drive needs VDD of 2.1 V or more (RM0385 3.3.2).
+  expectError("F7at1v9", "OverDrive: Hclk at OverDrive has nothing for vdd "
+                         "1.9 V (it covers 2.1 V and up)");
+  expectError("F7Scale1", "clockSetting Vos { level: Scale1 } can't run these "
+                          "clocks (Scale1: Hclk is 216 MHz, above its max of "
+                          "180 MHz at Scale1)");
+}
+
+// pico-sdk sets the RP2040's core voltage from the level the clocks need.
+TEST(ClockTree, Rp2CoreVoltageGoesToTheSdk) {
+  Rigs rigs;
+  // 12 MHz * 100 = 1200 MHz, / 6 / 1 = 200 MHz, as pico-sdk's 200 MHz
+  // settings.
+  rigs.add("Pico200", "RaspberryPiPico",
+           "clockSettings: [clockSetting PllSys { multiplier: 100 }, "
+           "clockSetting PllSysPostDiv1 { divide: 6 }, clockSetting PllSysOut "
+           "{ divide: 1 }]");
+  // 12 MHz * 125 = 1500 MHz / 5 / 1 = 300 MHz: faster than any level.
+  rigs.add("Pico300", "RaspberryPiPico",
+           "clockSettings: [clockSetting PllSysPostDiv1 { divide: 5 }, "
+           "clockSetting PllSysOut { divide: 1 }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+  auto definitions = [&](const std::string &name) {
+    std::map<std::string, int64_t> out;
+    auto tree = evaluate(resolver, name);
+    EXPECT_TRUE(tree.ok) << tree.error;
+    std::string error;
+    auto hw = resolver.resolve("", name, &error);
+    auto plan = planClockStart(*hw, tree);
+    EXPECT_TRUE(plan.ok) << plan.error;
+    for (const auto &d : plan.definitions) {
+      out[d.name] = d.value;
+    }
+    return out;
+  };
+  EXPECT_EQ(levelOf(resolver, "RaspberryPiPico", "Vreg"), "V110");
+  EXPECT_EQ(levelOf(resolver, "Pico200", "Vreg"), "V115");
+  auto fast = definitions("Pico200");
+  EXPECT_EQ(fast["SYS_CLK_HZ"], 200000000);
+  EXPECT_EQ(fast["SYS_CLK_VREG_VOLTAGE_MIN"], 12); // VREG_VOLTAGE_1_15
+  EXPECT_EQ(fast["SYS_CLK_VREG_VOLTAGE_AUTO_ADJUST"], 1);
+  EXPECT_EQ(definitions("RaspberryPiPico2")["SYS_CLK_VREG_VOLTAGE_MIN"], 11);
+  auto tooFast = evaluate(resolver, "Pico300");
+  EXPECT_FALSE(tooFast.ok);
+  EXPECT_NE(tooFast.error.find("ClkSys is 300 MHz, above its max of 200 MHz"),
+            std::string::npos)
+      << tooFast.error;
 }
