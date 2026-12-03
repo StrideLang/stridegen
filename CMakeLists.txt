@@ -27,6 +27,7 @@ set(STRIDEGEN_SRC
   src/passes/platforminitializer.cpp
   src/passes/policyvariantresolver.cpp
   src/passes/rateandtyperesolver.cpp
+  src/passes/sequencerresolver.cpp
   src/passes/streamexpander.cpp
   src/passes/typecastresolver.cpp
 )

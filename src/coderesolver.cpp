@@ -34,6 +34,7 @@
 #include "passes/policyvariantresolver.hpp"
 #include "passes/rateandtyperesolver.hpp"
 #include "passes/resolvercontext.hpp"
+#include "passes/sequencerresolver.hpp"
 #include "passes/streamexpander.hpp"
 #include "passes/typecastresolver.hpp"
 #include "stride/parser/declarationnode.h"
@@ -219,6 +220,7 @@ const FeatureConfig &CodeResolver::getFeatureConfig() const {
 void CodeResolver::process() {
   PlatformInitializer platformInit(*m_ctx);
   DomainResolver domainResolver(*m_ctx);
+  SequencerResolver sequencerResolver(*m_ctx);
   GpioConfigurator gpioConfigurator(*m_ctx, platformInit);
   I2cConfigurator i2cConfigurator(*m_ctx, platformInit);
   PolicyVariantResolver policyResolver(*m_ctx);
@@ -231,6 +233,7 @@ void CodeResolver::process() {
   platformInit.processSystem();
   domainResolver.resolveDomainAliases();
   domainResolver.lowerEventDomains();
+  sequencerResolver.lowerSequencers();
   gpioConfigurator.processGpio();
   i2cConfigurator.processI2c();
   platformInit.declarePlatformConstants();
