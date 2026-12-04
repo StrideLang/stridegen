@@ -1200,6 +1200,8 @@ void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
       if (auto fwProp = decl->getCompilerProperty("framework")) {
         constDecl->setCompilerProperty("framework", fwProp);
       }
+      // The resolver reads runtime:, ranges and defaults from the original
+      constDecl->setCompilerProperty("resourceConfiguration", decl);
       fwConfigs.push_back(constDecl);
     }
   }
@@ -1226,6 +1228,11 @@ void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
               std::static_pointer_cast<ValueNode>(fwNode)->getStringValue();
         }
         if (childFw == fwName) {
+          if (childDecl->getEntityType() == "resourceConfiguration" &&
+              !configEntry->getCompilerProperty("resourceConfiguration")) {
+            configEntry->setCompilerProperty("resourceConfiguration",
+                                             childDecl);
+          }
           newChildren[i] = configEntry;
           break;
         }

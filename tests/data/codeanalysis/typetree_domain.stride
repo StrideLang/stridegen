@@ -1,7 +1,7 @@
 
 # No system, so we need to call it RootDomain
 _domainDefinition TestDomain {
-	framework: _JitFramework
+	framework: _DesktopFramework
 	# requiresResources: [_RootContext]
 	# providesResources: [_DomainFunction]
 	rate: -1 # -1 is 'one-shot/final' domain

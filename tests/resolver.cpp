@@ -382,7 +382,7 @@ TEST(Resolver, TypeClassDefaults) {
   ASTNode tree = AST::parseFile(TESTS_SOURCE_DIR "resolver/type_class.stride");
   ASSERT_TRUE(tree != nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -431,7 +431,7 @@ TEST(Resolver, TypeClassRejectsNonMember) {
   ASTNode tree = AST::parseFile(TESTS_SOURCE_DIR "resolver/type_class.stride");
   ASSERT_TRUE(tree != nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -466,7 +466,7 @@ TEST(Resolver, ReadOnlyPortAttributes) {
       AST::parseFile(TESTS_SOURCE_DIR "resolver/read_only_port.stride");
   ASSERT_TRUE(tree != nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -493,7 +493,7 @@ TEST(Resolver, MultiInstanceStreamContinues) {
       AST::parseFile(TESTS_SOURCE_DIR "resolver/broadcast_tail.stride");
   ASSERT_TRUE(tree != nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -841,7 +841,7 @@ DefaultDomA >> DefaultDomB;
   ASTNode tree = AST::parseFile(fileName.c_str());
   ASSERT_NE(tree, nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -903,7 +903,7 @@ Mid2 >> Out2;
   ASTNode tree = AST::parseFile(fileName.c_str());
   ASSERT_NE(tree, nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -1193,7 +1193,7 @@ TEST(Resolver, FrameworkSupportLevelWarnsFromStrideData) {
   auto strideroot = ASTFunctions::getDefaultStrideRoot();
   {
     auto fileName = writeCodeToFile(R"(
-use JIT version 1.0
+use Desktop version 1.0
 
 signal Out { default: 0.0 }
 1.0 >> Out;

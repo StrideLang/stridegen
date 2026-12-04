@@ -92,10 +92,10 @@ TEST(StrideSystem, FrameworkDataTypeNames) {
     EXPECT_EQ(frameworkName(stm32.getFrameworkDataType("STM32", "Real")),
               "float");
 
-    StrideSystem jit(strideRoot, "JIT", 1, 0, {});
-    EXPECT_EQ(frameworkName(jit.getFrameworkDataType("JIT", "Real")), "double");
-    EXPECT_EQ(frameworkName(jit.getFrameworkDataType("JIT", "Int")), "int32_t");
-    EXPECT_EQ(frameworkName(jit.getFrameworkDataType("JIT", "UInt")),
+    StrideSystem jit(strideRoot, "Desktop", 1, 0, {});
+    EXPECT_EQ(frameworkName(jit.getFrameworkDataType("Desktop", "Real")), "double");
+    EXPECT_EQ(frameworkName(jit.getFrameworkDataType("Desktop", "Int")), "int32_t");
+    EXPECT_EQ(frameworkName(jit.getFrameworkDataType("Desktop", "UInt")),
               "uint32_t");
 }
 

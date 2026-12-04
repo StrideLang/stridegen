@@ -21,6 +21,7 @@ set(TEST_SOURCES
   compiler_properties.cpp
   codeanalysis_tests.cpp
   codevalidator_tests.cpp
+  resourceresolver_tests.cpp
   stridesystem_tests.cpp
   hardwareresolver_tests.cpp
   i2cconfigurator_tests.cpp

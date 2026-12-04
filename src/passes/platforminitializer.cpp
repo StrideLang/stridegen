@@ -97,7 +97,7 @@ void PlatformInitializer::initializeSystemAndPolicies() {
     m_ctx.system = std::make_shared<StrideSystem>(
         m_ctx.striderootDir, "", -1, -1, importList, m_ctx.featureConfig,
         includePaths, compOpts);
-    m_ctx.policyManager.loadPlatform(m_ctx.striderootDir, "JIT", "");
+    m_ctx.policyManager.loadPlatform(m_ctx.striderootDir, "Desktop", "");
   }
 }
 

@@ -19,6 +19,7 @@ set(STRIDEGEN_SRC
   src/componentintegrity.cpp
   src/componentindex.cpp
   src/resourceprovider.cpp
+  src/resourceresolver.cpp
   src/passes/astnormalizer.cpp
   src/passes/connectionanddependencyanalyzer.cpp
   src/passes/domainresolver.cpp
@@ -48,6 +49,7 @@ set(STRIDEGEN_HEADERS
   include/stride/stridegen/componentintegrity.hpp
   include/stride/stridegen/componentindex.hpp
   include/stride/stridegen/resourceprovider.hpp
+  include/stride/stridegen/resourceresolver.hpp
 )
 
 if ("${CMAKE_SYSTEM_NAME}" MATCHES "Linux")

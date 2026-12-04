@@ -90,7 +90,7 @@ TEST(CodeValidator, ShadowedSymbolInReactionOrLoop) {
   // The system brings in the library types that make reactions and loops
   // code generators and domain members.
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -120,7 +120,7 @@ TEST(CodeValidator, DataTypesAndSchemaTypes) {
   ASTNode tree = AST::parseFile(TESTS_SOURCE_DIR "validator/data_types.stride");
   ASSERT_TRUE(tree != nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -208,7 +208,7 @@ TEST(CodeValidator, LossyConversions) {
       AST::parseFile(TESTS_SOURCE_DIR "validator/lossy_conversions.stride");
   ASSERT_TRUE(tree != nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -308,7 +308,7 @@ RatedSig >> OutSig;
   ASTNode tree = AST::parseFile(tempFile.c_str());
   ASSERT_NE(tree, nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -346,7 +346,7 @@ signal ZeroRateSig { rate: 0 domain: RateDom }
   ASTNode tree = AST::parseFile(tempFile.c_str());
   ASSERT_NE(tree, nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -384,7 +384,7 @@ signal Arr[8] { domain: AudioDom }
   ASTNode tree = AST::parseFile(tempFile.c_str());
   ASSERT_NE(tree, nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -416,7 +416,7 @@ TEST(CodeValidator, EnumConstantGroups) {
       AST::parseFile(TESTS_SOURCE_DIR "validator/enum_constants.stride");
   ASSERT_TRUE(tree != nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -582,13 +582,13 @@ resource _LimitedDmaChannel {
 }
 
 _domainDefinition DomA {
-    framework: _JitFramework
+    framework: _DesktopFramework
     requiresResources: [_ExclusiveHwTimer, _LimitedDmaChannel]
     rate: 1000
 }
 
 _domainDefinition DomB {
-    framework: _JitFramework
+    framework: _DesktopFramework
     requiresResources: [_ExclusiveHwTimer, _LimitedDmaChannel]
     rate: 2000
 }
@@ -606,7 +606,7 @@ B + 1.0 >> B;
   ASTNode tree = AST::parseFile(tempFile.c_str());
   ASSERT_NE(tree, nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -638,7 +638,7 @@ TEST(CodeValidator, PioInstructionOverflowEnforcement) {
   auto strideroot = ASTFunctions::getDefaultStrideRoot();
   std::ostringstream ss;
   ss << "_domainDefinition PioOverflowDom {\n"
-     << "    framework: _JitFramework\n"
+     << "    framework: _DesktopFramework\n"
      << "    execution: ExecutionHardware\n"
      << "    requiresResources: [_Pio0_Sm0]\n"
      << "    rate: 1000000\n"
@@ -656,7 +656,7 @@ TEST(CodeValidator, PioInstructionOverflowEnforcement) {
   ASTNode tree = AST::parseFile(tempFile.c_str());
   ASSERT_NE(tree, nullptr);
   tree->addChild(
-      std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
   ASTFunctions::preprocess(tree);
 
   CodeResolver resolver(tree, strideroot);
@@ -782,7 +782,7 @@ struct ValidatedProgram {
       return;
     }
     tree->addChild(
-        std::make_shared<SystemNode>("JIT", 1, 0, __FILE__, __LINE__));
+        std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
     ASTFunctions::preprocess(tree);
     CodeResolver resolver(tree, ASTFunctions::getDefaultStrideRoot());
     resolver.process();
@@ -941,8 +941,8 @@ signal Level { type: Real domain: Holder.anything default: 0 }
 TEST(CodeValidator, CallPropertySignalsTakeTheCallsRate) {
   ValidatedProgram program(R"(
 import Dsp::Generators as Generators
-_domainDefinition RootDomain { framework: _JitFramework rate: none }
-_domainDefinition AudioDomain { framework: _JitFramework rate: 48000 parentDomain: RootDomain }
+_domainDefinition RootDomain { framework: _DesktopFramework rate: none }
+_domainDefinition AudioDomain { framework: _DesktopFramework rate: 48000 parentDomain: RootDomain }
 
 signal Freq { domain: AudioDomain default: 480.0 type: Real }
 signal Out { domain: AudioDomain default: 0.0 type: Real }
@@ -962,9 +962,9 @@ Generators::Oscillator(frequency: Freq) >> Out;
 TEST(CodeValidator, CallPropertySignalsInAnotherDomainKeepTheirDomainsRate) {
   ValidatedProgram program(R"(
 import Dsp::Generators as Generators
-_domainDefinition RootDomain { framework: _JitFramework rate: none }
-_domainDefinition ControlDomain { framework: _JitFramework rate: 100 parentDomain: RootDomain }
-_domainDefinition AudioDomain { framework: _JitFramework rate: 48000 parentDomain: RootDomain }
+_domainDefinition RootDomain { framework: _DesktopFramework rate: none }
+_domainDefinition ControlDomain { framework: _DesktopFramework rate: 100 parentDomain: RootDomain }
+_domainDefinition AudioDomain { framework: _DesktopFramework rate: 48000 parentDomain: RootDomain }
 
 signal Freq { domain: ControlDomain default: 480.0 type: Real }
 signal Out { domain: AudioDomain default: 0.0 type: Real }
