@@ -319,6 +319,12 @@ void AstNormalizer::declareInternalEntitiesForNode(const ASTNode &node,
                                                    subScope, m_ctx.tree);
           portEntityDecl->replacePropertyValue(
               "rate", std::make_shared<ValueNode>(__FILE__, __LINE__));
+          // The port names an entity the callable doesn't declare: the
+          // validator reports it (it has no type, only the default)
+          portEntityDecl->setCompilerProperty(
+              "_undeclaredPortEntity",
+              std::make_shared<ValueNode>(true, __FILE__, __LINE__));
+          nameNode->copyLocationTo(portEntityDecl);
           internalEntities->addChild(portEntityDecl);
         }
         auto declType = ASTQuery::findTypeDeclaration(portEntityDecl, subScope,

@@ -743,6 +743,71 @@ std::vector<LangError> CodeValidator::findUnsizedPorts(const ASTNode &tree) {
   return errors;
 }
 
+namespace {
+void collectUndeclaredPortEntities(const ASTNode &node,
+                                   std::vector<LangError> &errors) {
+  if (!node || (node->getNodeType() != AST::Declaration &&
+                node->getNodeType() != AST::ArrayDeclaration)) {
+    return;
+  }
+  auto decl = std::static_pointer_cast<DeclarationNode>(node);
+  auto ports = decl->getPropertyValue("ports");
+  auto entities = decl->getPropertyValue("entities");
+  if (ports && ports->getNodeType() == AST::List) {
+    // The normalizer declares a signal for a port entity the callable
+    // doesn't; those count as undeclared
+    std::set<std::string> declared;
+    if (entities && entities->getNodeType() == AST::List) {
+      for (const auto &member : entities->getChildren()) {
+        if (member && (member->getNodeType() == AST::Declaration ||
+                       member->getNodeType() == AST::ArrayDeclaration) &&
+            !member->getCompilerProperty("_undeclaredPortEntity")) {
+          declared.insert(
+              std::static_pointer_cast<DeclarationNode>(member)->getName());
+        }
+      }
+    }
+    for (const auto &port : ports->getChildren()) {
+      if (!port || port->getNodeType() != AST::Declaration) {
+        continue;
+      }
+      auto portDecl = std::static_pointer_cast<DeclarationNode>(port);
+      auto entity = portDecl->getPropertyValue("entity");
+      if (!entity || (entity->getNodeType() != AST::Entity &&
+                      entity->getNodeType() != AST::Array)) {
+        continue;
+      }
+      std::string name = ASTQuery::getNodeName(entity);
+      if (!name.empty() && !declared.count(name)) {
+        LangError error;
+        error.type = LangError::UndeclaredSymbol;
+        (entity->getLine() > 0 ? entity : port)->copyLocationTo(error);
+        error.errorTokens = {name};
+        errors.push_back(error);
+      }
+    }
+  }
+  // Callables declared inside it
+  if (entities && entities->getNodeType() == AST::List) {
+    for (const auto &member : entities->getChildren()) {
+      collectUndeclaredPortEntities(member, errors);
+    }
+  }
+}
+} // namespace
+
+std::vector<LangError>
+CodeValidator::findUndeclaredPortEntities(const ASTNode &tree) {
+  std::vector<LangError> errors;
+  if (!tree) {
+    return errors;
+  }
+  for (const auto &child : tree->getChildren()) {
+    collectUndeclaredPortEntities(child, errors);
+  }
+  return errors;
+}
+
 std::vector<LangError> CodeValidator::findDefaultsNotReady(const ASTNode &tree) {
   std::vector<LangError> errors;
   if (!tree) {
@@ -1556,6 +1621,7 @@ void CodeValidator::validate() {
   appendDiagnostics(m_errors, ASTValidation::findReactionMainInputs(m_tree));
   appendDiagnostics(m_errors, findInvalidCrossDomainAccess(m_tree));
   appendDiagnostics(m_errors, findDefaultsNotReady(m_tree));
+  appendDiagnostics(m_errors, findUndeclaredPortEntities(m_tree));
   validateLoopIteratorTripCounts(m_tree, m_errors);
   appendDiagnostics(m_errors,
                     ASTValidation::findInvalidConnectionProperties(m_tree));

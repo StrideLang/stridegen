@@ -78,6 +78,11 @@ public:
   // top-level stream or a domain's onLoad (both run at load, before init).
   static std::vector<LangError> findDefaultsNotReady(const ASTNode &tree);
 
+  // A port's entity is one its callable declares in entities: a port that
+  // names nothing has no type, so what is passed to it gets the default
+  // type (a String passed as a Real overflows its slot).
+  static std::vector<LangError> findUndeclaredPortEntities(const ASTNode &tree);
+
   // Resource dependency and conflict validation: checks that operations in each
   // active domain have their required resources (and transitive dependsOn)
   // satisfied by the domain, and enforces exclusive resources, maxInstances,

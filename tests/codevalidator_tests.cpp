@@ -1206,6 +1206,36 @@ Copy + 1.0 >> Copy;
       << program.allErrors();
 }
 
+// A port names an entity the callable declares: one that doesn't exist
+// has no type, so a value passed to it gets the default type and can be
+// stored into a slot of the wrong size
+TEST(CodeValidator, PortEntityMustBeDeclared) {
+  ValidatedProgram program(R"(
+module Report {
+    ports: [
+        mainInputPort InputPort { entity: Input }
+        propertyInputPort MessagePort { name: "message" entity: Message }
+    ]
+    entities: [
+        signal Input { type: Real domain: RootDomain }
+    ]
+    streams: [
+    ]
+}
+signal In { type: Real default: 1.0 domain: RootDomain }
+In >> Report(message: "hello");
+)",
+                           "temp_validator_port_entity.stride");
+  ASSERT_NE(program.tree, nullptr);
+  auto errors = program.errorsOfType(LangError::UndeclaredSymbol);
+  bool reported = false;
+  for (const auto &error : errors) {
+    reported = reported || (!error.errorTokens.empty() &&
+                            error.errorTokens[0] == "Message");
+  }
+  EXPECT_TRUE(reported) << program.allErrors();
+}
+
 // What a state's streams leave without a rate gets the rate of the domain
 // that ticks its state machine
 TEST(CodeValidator, StateStreamsTakeTheRateOfTheTickingDomain) {
