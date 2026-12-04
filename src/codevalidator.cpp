@@ -481,6 +481,34 @@ bool streamTargetBoundAtCall(const std::shared_ptr<StreamNode> &stream,
   return false;
 }
 
+// Whether a domain runs on a thread of its own (execution: ExecutionThread)
+bool runsOnOwnThread(const std::string &domain, const ASTNode &tree) {
+  auto decl = ASTQuery::findDomainDeclaration(domain, tree);
+  auto exec = decl ? decl->getPropertyValue("execution") : nullptr;
+  if (!exec || exec->getNodeType() == AST::None) {
+    return false;
+  }
+  if (auto origin = exec->getCompilerProperty("resolvedFrom");
+      origin && origin->getNodeType() == AST::Declaration) {
+    return std::static_pointer_cast<DeclarationNode>(origin)->getName() ==
+           "ExecutionThread";
+  }
+  if (exec->getNodeType() == AST::Int) {
+    return std::static_pointer_cast<ValueNode>(exec)->getIntValue() == 2;
+  }
+  return ASTQuery::getNodeName(exec).find("ExecutionThread") !=
+         std::string::npos;
+}
+
+// A one-shot domain (rate -1): it writes before other domains start
+bool runsOnce(const std::string &domain, const ASTNode &tree) {
+  auto decl = ASTQuery::findDomainDeclaration(domain, tree);
+  auto rate = decl ? decl->getPropertyValue("rate") : nullptr;
+  return rate &&
+         (rate->getNodeType() == AST::Int || rate->getNodeType() == AST::Real) &&
+         std::static_pointer_cast<ValueNode>(rate)->toReal() < 0;
+}
+
 // A read is checked when both domains are known. A domain set at the call
 // (see declarationDomain) is valid by its type: any domain it allows can be
 // the one the call gives.
@@ -554,6 +582,26 @@ void validateStreamCrossDomainAccess(const std::shared_ptr<StreamNode> &stream,
       continue;
     }
     if (!ASTQuery::getCommonAncestorDomain(sourceDom, targetDom, tree).empty()) {
+      // Allowed, but a domain on a thread of its own can be in the middle of
+      // writing an array while the other reads it: only a single number or
+      // switch is read whole
+      if (decl->getNodeType() == AST::ArrayDeclaration &&
+          !runsOnce(sourceDom, tree) &&
+          (runsOnOwnThread(sourceDom, tree) ||
+           runsOnOwnThread(targetDom, tree))) {
+        LangError error;
+        error.type = LangError::ConstraintFail;
+        sourceNode->copyLocationTo(error);
+        error.errorTokens = {
+            ASTQuery::getNodeName(sourceNode), sourceNode->getFilename(),
+            std::to_string(sourceNode->getLine()),
+            "'" + ASTQuery::getNodeName(sourceNode) + "' is an array in '" +
+                sourceDom + "', read from '" + targetDom +
+                "', and the two run on different threads: the read can see "
+                "it half written. Only a single number or switch can be read "
+                "across threads"};
+        errors.push_back(error);
+      }
       continue;
     }
     if (hasConnectionBetween(sourceDom, targetDom, tree)) {

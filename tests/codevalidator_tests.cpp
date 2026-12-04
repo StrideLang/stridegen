@@ -569,6 +569,46 @@ Angle >> Sin() >> Out;
   }
 }
 
+// The Desktop timer domain runs on a thread of its own: the loop can read a
+// number it writes, not an array
+TEST(CodeValidator, ArraysAreNotReadAcrossThreads) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  std::string code = R"(
+use Desktop version 1.0
+
+signal Level { type: Real default: 0.0 domain: PlatformTimerDomain }
+signal Levels[4] { type: Real default: 0.0 domain: PlatformTimerDomain }
+signal Seen { type: Real default: 0.0 domain: PlatformLoopDomain }
+signal SeenAll[4] { type: Real default: 0.0 domain: PlatformLoopDomain }
+Level + 1.0 >> Level;
+Levels + 1.0 >> Levels;
+Level >> Seen;
+Levels >> SeenAll;
+)";
+  std::string tempFile = "temp_validator_threads.stride";
+  {
+    std::ofstream out(tempFile);
+    out << code;
+  }
+  ASTNode tree = AST::parseFile(tempFile.c_str());
+  ASSERT_NE(tree, nullptr);
+  ASTFunctions::preprocess(tree);
+  CodeResolver resolver(tree, strideroot);
+  resolver.process();
+
+  CodeValidator validator(tree);
+  std::vector<std::string> arrays;
+  for (const auto &err : validator.getErrors()) {
+    if (err.type == LangError::ConstraintFail && err.errorTokens.size() > 3 &&
+        err.errorTokens[3].find("different threads") != std::string::npos) {
+      arrays.push_back(err.errorTokens[0]);
+    }
+  }
+  ASSERT_EQ(arrays.size(), 1u);
+  EXPECT_EQ(arrays[0], "Levels");
+  std::remove(tempFile.c_str());
+}
+
 TEST(CodeValidator, ExclusiveResourceAndMaxInstancesEnforcement) {
   auto strideroot = ASTFunctions::getDefaultStrideRoot();
   std::string code = R"(
