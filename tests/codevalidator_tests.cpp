@@ -609,6 +609,49 @@ Levels >> SeenAll;
   std::remove(tempFile.c_str());
 }
 
+// The Desktop audio domain's rate is a runtime setting: a subdomain cannot
+// tick at a fixed ratio to it
+TEST(CodeValidator, NoRateDividedSubdomainsOfRuntimeRateDomains) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  std::string code = R"(
+use Desktop version 1.0
+
+_domainDefinition ControlDom {
+    framework: _DesktopFramework
+    parentDomain: DesktopAudioDomain
+    rate: 1000
+    domainFunctionCode: ''
+}
+
+signal Fast { type: Real default: 0.0 domain: PlatformAudioDomain }
+signal Slow { type: Real default: 0.0 domain: ControlDom }
+Fast + 1.0 >> Fast;
+Slow + 1.0 >> Slow;
+)";
+  std::string tempFile = "temp_validator_runtime_rate.stride";
+  {
+    std::ofstream out(tempFile);
+    out << code;
+  }
+  ASTNode tree = AST::parseFile(tempFile.c_str());
+  ASSERT_NE(tree, nullptr);
+  ASTFunctions::preprocess(tree);
+  CodeResolver resolver(tree, strideroot);
+  resolver.process();
+
+  CodeValidator validator(tree);
+  bool found = false;
+  for (const auto &err : validator.getErrors()) {
+    if (err.type == LangError::ConstraintFail && err.errorTokens.size() > 3 &&
+        err.errorTokens[0] == "ControlDom" &&
+        err.errorTokens[3].find("_AudioDeviceRate") != std::string::npos) {
+      found = true;
+    }
+  }
+  EXPECT_TRUE(found);
+  std::remove(tempFile.c_str());
+}
+
 TEST(CodeValidator, ExclusiveResourceAndMaxInstancesEnforcement) {
   auto strideroot = ASTFunctions::getDefaultStrideRoot();
   std::string code = R"(

@@ -1355,6 +1355,57 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
     }
   }
 
+  // A domain whose rate is a runtime setting cannot have subdomains that
+  // tick at a rate of their own: their ratio to it is fixed when compiled
+  auto runtimeRateOf = [&](const std::shared_ptr<DeclarationNode> &dom)
+      -> std::string {
+    auto rate = dom ? dom->getPropertyValue("rate") : nullptr;
+    auto origin = rate ? rate->getCompilerProperty("resolvedFrom") : nullptr;
+    if (!origin || origin->getNodeType() != AST::Declaration) {
+      return {};
+    }
+    auto constant = std::static_pointer_cast<DeclarationNode>(origin);
+    auto config = constant->getCompilerProperty("resourceConfiguration");
+    if (!config || config->getNodeType() != AST::Declaration) {
+      return {};
+    }
+    auto runtime = std::static_pointer_cast<DeclarationNode>(config)
+                       ->getPropertyValue("runtime");
+    return runtime && runtime->getNodeType() == AST::Switch &&
+                   std::static_pointer_cast<ValueNode>(runtime)
+                       ->getSwitchValue()
+               ? constant->getName()
+               : std::string();
+  };
+  for (const auto &child : activeDomains) {
+    auto childDecl = allDomains[child];
+    auto parentProp = childDecl->getPropertyValue("parentDomain");
+    if (!parentProp || parentProp->getNodeType() == AST::None) {
+      continue;
+    }
+    const std::string parent = stripQualifier(ASTQuery::getNodeName(parentProp));
+    auto parentDecl = allDomains.count(parent) ? allDomains[parent] : nullptr;
+    const std::string setting = runtimeRateOf(parentDecl);
+    if (setting.empty() || isIsolatedDomain(childDecl)) {
+      continue;
+    }
+    auto childRate = childDecl->getPropertyValue("rate");
+    if (childRate &&
+        (childRate->getNodeType() == AST::Int ||
+         childRate->getNodeType() == AST::Real) &&
+        std::static_pointer_cast<ValueNode>(childRate)->toReal() > 0) {
+      emitError(LangError::ConstraintFail, childDecl,
+                {child, childDecl->getFilename(),
+                 std::to_string(childDecl->getLine()),
+                 "'" + child + "' ticks at a rate of its own inside '" +
+                     parent + "', whose rate is the runtime setting " +
+                     setting +
+                     ": the ratio between them would be wrong after the "
+                     "setting changes. Give it no rate, or run it on a "
+                     "thread of its own"});
+    }
+  }
+
   // DomainStop, DomainStart, DomainConfigure and DomainStatus name a domain
   // a driver runs, and a runtime setting of the resources it holds
   auto joined = [](const std::vector<std::string> &names) {
@@ -1433,14 +1484,15 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
         settings.push_back(setting.name);
       }
     }
-    if (op == "DomainStatus" && *settingName == "running") {
+    if (op == "DomainStatus" &&
+        (*settingName == "running" || *settingName == "rate")) {
       return;
     }
     if (std::find(settings.begin(), settings.end(), *settingName) ==
         settings.end()) {
       fail("'" + *settingName + "' is not a runtime setting of '" + domain +
            "'. Its settings: " + joined(settings) +
-           (op == "DomainStatus" ? " (or 'running')" : ""));
+           (op == "DomainStatus" ? " (or 'running', 'rate')" : ""));
     }
   };
   std::function<void(const ASTNode &)> findControls = [&](const ASTNode &node) {

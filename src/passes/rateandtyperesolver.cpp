@@ -679,6 +679,12 @@ void RateAndTypeResolver::setDeclarationType(
   if (oldType && oldType->getNodeType() != AST::None) {
     return;
   }
+  // A type the streams could not name (a signal read in its own expression,
+  // Phase + 0.01 >> Phase): it keeps no type, and is a Real
+  if (!type || (type->getNodeType() == AST::Entity &&
+                ASTQuery::getNodeName(type).empty())) {
+    return;
+  }
   if (ASTQuery::getDataTypeClassNames(decl, m_ctx.tree).empty()) {
     return;
   }

@@ -268,8 +268,12 @@ ASTNode SequencerResolver::resolveDomainRateExpr(
   if (rateNode->getNodeType() == AST::Entity) {
     if (auto constDecl = ASTQuery::findDeclarationByName(
             ASTQuery::getNodeName(rateNode), {}, m_ctx.tree, {})) {
-      if (constDecl->getEntityType() == "constant") {
-        auto val = constDecl->getPropertyValue("value");
+      // A constant, or a resourceConfiguration (a framework's rate setting,
+      // such as _TimerRate) before it becomes one: its default
+      const std::string &kind = constDecl->getEntityType();
+      if (kind == "constant" || kind == "resourceConfiguration") {
+        auto val = constDecl->getPropertyValue(
+            kind == "constant" ? "value" : "default");
         if (val && val->getNodeType() == AST::Int) {
           int64_t r = std::static_pointer_cast<ValueNode>(val)->getIntValue();
           if (r > 0) {
@@ -290,6 +294,14 @@ ASTNode SequencerResolver::resolveDomainRateExpr(
         }
       }
     }
+  }
+  // A name not declared yet at this point (a framework's resourceConfiguration
+  // is added later): later passes resolve it like an expression
+  if (rateNode->getNodeType() == AST::Entity &&
+      !ASTQuery::findDeclarationByName(ASTQuery::getNodeName(rateNode), {},
+                                       m_ctx.tree, {})) {
+    isValidPositiveRate = true;
+    return rateNode->deepCopy();
   }
   if (rateNode->getNodeType() == AST::MemberAccess ||
       rateNode->getNodeType() == AST::Expression) {
