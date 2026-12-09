@@ -40,6 +40,7 @@
 #include <functional>
 #include <optional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -1085,6 +1086,14 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
     }
   }
 
+  // The resources the program's operations use, each with the first
+  // operation that uses it, for `excludes`
+  struct ResourceUse {
+    std::string op;
+    ASTNode at;
+  };
+  std::map<std::string, ResourceUse> usedResources;
+
   // Operation resource checking per active domain
   auto checkDeclResources =
       [&](const std::shared_ptr<DeclarationNode> &opDecl,
@@ -1098,6 +1107,8 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
         std::set<std::string> visitedReq(reqQueue.begin(), reqQueue.end());
         for (size_t idx = 0; idx < reqQueue.size(); ++idx) {
           std::string req = reqQueue[idx];
+          usedResources.emplace(
+              req, ResourceUse{displayOp, reportNode ? reportNode : opDecl});
           if (!eff.count(req)) {
             emitError(LangError::MissingDomainResource,
                       reportNode ? reportNode : opDecl,
@@ -1441,6 +1452,44 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
       if (pioInstrCount > 32) {
         emitError(LangError::PioInstructionOverflow, domDecl,
                   {domName, std::to_string(pioInstrCount), "_Pio0"});
+      }
+    }
+  }
+
+  // Resources that may not be used together: either may list the other
+  {
+    std::set<std::pair<std::string, std::string>> reported;
+    for (const auto &[resName, use] : usedResources) {
+      auto resIt = allResources.find(resName);
+      if (resIt == allResources.end() || !resIt->second) {
+        continue;
+      }
+      for (const auto &other : getResourceList(resIt->second, "excludes")) {
+        auto otherIt = usedResources.find(other);
+        if (otherIt == usedResources.end() || other == resName) {
+          continue;
+        }
+        auto pair = std::minmax(resName, other);
+        if (!reported.insert({pair.first, pair.second}).second) {
+          continue;
+        }
+        // Reported at the use that comes later in its file, naming the
+        // earlier one
+        const ResourceUse *first = &otherIt->second;
+        const ResourceUse *second = &use;
+        std::string firstRes = other, secondRes = resName;
+        if (first->at && second->at &&
+            first->at->getFilename() == second->at->getFilename() &&
+            first->at->getLine() > second->at->getLine()) {
+          std::swap(first, second);
+          std::swap(firstRes, secondRes);
+        }
+        std::string where =
+            first->at ? first->at->getFilename() + ":" +
+                            std::to_string(first->at->getLine())
+                      : std::string("?");
+        emitError(LangError::ConflictingResourceUse, second->at,
+                  {second->op, secondRes, firstRes, first->op, where});
       }
     }
   }

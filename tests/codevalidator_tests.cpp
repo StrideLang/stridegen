@@ -492,6 +492,84 @@ TickCount + 1 >> TickCount;
   std::remove(tempFile.c_str());
 }
 
+namespace {
+std::vector<LangError> resourceUseErrors(const std::string &code,
+                                         const std::string &tempFile) {
+  {
+    std::ofstream out(tempFile);
+    out << code;
+  }
+  ASTNode tree = AST::parseFile(tempFile.c_str());
+  std::remove(tempFile.c_str());
+  if (!tree) {
+    ADD_FAILURE() << "parse failed";
+    return {};
+  }
+  ASTFunctions::preprocess(tree);
+  CodeResolver resolver(tree, ASTFunctions::getDefaultStrideRoot());
+  resolver.process();
+  CodeValidator validator(tree);
+  return validator.getErrors();
+}
+} // namespace
+
+// Text and raw bytes sent on one serial port corrupt each other: the
+// framework's text resource lists the byte resource in `excludes`
+TEST(CodeValidator, SerialTextAndBytesConflict) {
+  auto errors = resourceUseErrors(R"(
+use AVR version 1.0 on ArduinoUno
+
+signal Byte { type: UInt8 domain: AvrLoopDomain default: 65 }
+"hello" >> PrintLn();
+Byte >> __AvrSerialWriteByte();
+)",
+                                  "temp_validator_serial_conflict.stride");
+  int conflicts = 0;
+  for (const auto &err : errors) {
+    if (err.type == LangError::ConflictingResourceUse) {
+      ++conflicts;
+      ASSERT_EQ(err.errorTokens.size(), 5u);
+      // Reported at the later use, naming the earlier one
+      EXPECT_EQ(err.errorTokens[0], "__AvrSerialWriteByte");
+      EXPECT_EQ(err.errorTokens[1], "_AvrSerialBytes");
+      EXPECT_EQ(err.errorTokens[2], "_AvrSerialText");
+      EXPECT_EQ(err.errorTokens[3], "PrintLn");
+      EXPECT_EQ(err.lineNumber, 6);
+    }
+  }
+  EXPECT_EQ(conflicts, 1);
+}
+
+// Receiving bytes goes with either way of sending, and each way of sending
+// is fine alone
+TEST(CodeValidator, SerialUsesThatDoNotConflict) {
+  const char *programs[] = {
+      R"(
+use AVR version 1.0 on ArduinoUno
+
+signal Received { type: Int domain: AvrLoopDomain default: 0 }
+"hello" >> PrintLn();
+__AvrSerialReadByte() >> Received;
+)",
+      R"(
+use AVR version 1.0 on ArduinoUno
+
+signal Byte { type: UInt8 domain: AvrLoopDomain default: 65 }
+signal Received { type: Int domain: AvrLoopDomain default: 0 }
+Byte >> __AvrSerialWriteByte();
+__AvrSerialReadByte() >> Received;
+)"};
+  for (const char *program : programs) {
+    for (const auto &err :
+         resourceUseErrors(program, "temp_validator_serial_ok.stride")) {
+      EXPECT_NE(err.type, LangError::ConflictingResourceUse)
+          << err.getErrorText();
+      EXPECT_NE(err.type, LangError::MissingDomainResource)
+          << err.getErrorText();
+    }
+  }
+}
+
 TEST(CodeValidator, IsrDomainSelectsPoly5WithFastPolicyAndRejectsSinWithoutPolicy) {
   auto strideroot = ASTFunctions::getDefaultStrideRoot();
   // 1. AvrTimer1IsrDomain has qualityPolicy: QualityPolicy::Fast -> Sin()
