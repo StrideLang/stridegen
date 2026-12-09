@@ -500,6 +500,29 @@ bool runsOnOwnThread(const std::string &domain, const ASTNode &tree) {
          std::string::npos;
 }
 
+// Whether descendant runs on ancestor's thread: it is under ancestor, and
+// no domain on the way (descendant included) runs on a thread of its own,
+// like a sample domain inside its audio block domain
+bool runsInsideOf(const std::string &descendant, const std::string &ancestor,
+                  const ASTNode &tree) {
+  std::string current = descendant;
+  for (int depth = 0; depth < 32 && !current.empty(); ++depth) {
+    if (current == ancestor) {
+      return true;
+    }
+    if (runsOnOwnThread(current, tree)) {
+      return false;
+    }
+    auto decl = ASTQuery::findDomainDeclaration(current, tree);
+    auto parent = decl ? decl->getPropertyValue("parentDomain") : nullptr;
+    if (!parent || parent->getNodeType() == AST::None) {
+      return false;
+    }
+    current = ASTQuery::getNodeName(parent);
+  }
+  return false;
+}
+
 // A one-shot domain (rate -1): it writes before other domains start
 bool runsOnce(const std::string &domain, const ASTNode &tree) {
   auto decl = ASTQuery::findDomainDeclaration(domain, tree);
@@ -587,6 +610,8 @@ void validateStreamCrossDomainAccess(const std::shared_ptr<StreamNode> &stream,
       // switch is read whole
       if (decl->getNodeType() == AST::ArrayDeclaration &&
           !runsOnce(sourceDom, tree) &&
+          !runsInsideOf(sourceDom, targetDom, tree) &&
+          !runsInsideOf(targetDom, sourceDom, tree) &&
           (runsOnOwnThread(sourceDom, tree) ||
            runsOnOwnThread(targetDom, tree))) {
         LangError error;
