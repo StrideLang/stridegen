@@ -46,6 +46,21 @@ public:
   // Domain queries
   static ASTNode getNodeDomain(const ASTNode &node, const ScopeStack &scopeStack,
                                const ASTNode &tree);
+  // For a call to a module that suspends a domain (its `suspendsDomain:`
+  // names one of its property ports, as Sleep's does), the call's value for
+  // that port: the domain to suspend. nullptr for any other call, or when
+  // the call leaves the port out.
+  static bool suspendsDomain(const std::shared_ptr<DeclarationNode> &decl);
+  // The PIO instruction a call compiles to in a hardware-executed PIO
+  // domain: the word after "llvm::pio" in its platformModule's processing
+  // ("pull", "set", ...), "set" for a GPIO write ("llvm::gpio write"), and
+  // for a module, the operation of the first call in its streams that has
+  // one (DigitalIO::Led). Empty when the call is not a PIO operation.
+  static std::string pioOperation(const std::shared_ptr<FunctionNode> &call,
+                                  const ScopeStack &scope, const ASTNode &tree);
+  static ASTNode
+  suspendedDomain(const std::shared_ptr<FunctionNode> &call,
+                  const std::shared_ptr<DeclarationNode> &decl);
   static std::string getNodeDomainName(const ASTNode &node,
                                        const ScopeStack &scopeStack,
                                        const ASTNode &tree);

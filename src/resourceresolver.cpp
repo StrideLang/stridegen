@@ -162,13 +162,12 @@ ResourcePlan::streamDomain(const std::shared_ptr<StreamNode> &stream,
     }
     if (n->getNodeType() == AST::Function) {
       auto fn = std::static_pointer_cast<FunctionNode>(n);
-      if (fn->getName() == "Sleep") {
-        if (auto domProp = fn->getPropertyValue("domain")) {
-          std::string cand = RR::stripQualifier(ASTQuery::getNodeName(domProp));
-          if (domains.count(cand)) {
-            found = cand;
-            return;
-          }
+      if (auto domProp = CodeAnalysis::suspendedDomain(
+              fn, ASTQuery::findDeclarationForNode(fn, {}, tree))) {
+        std::string cand = RR::stripQualifier(ASTQuery::getNodeName(domProp));
+        if (domains.count(cand)) {
+          found = cand;
+          return;
         }
       }
     }

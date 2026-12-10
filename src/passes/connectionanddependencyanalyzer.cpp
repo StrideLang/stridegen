@@ -16,6 +16,7 @@
 #include "stride/parser/propertynode.h"
 #include "stride/parser/valuenode.h"
 #include "stride/stridegen/codeanalysis.hpp"
+#include "stride/stridegen/resourceresolver.hpp"
 #include "stride/utils/astfunctions.h"
 #include "stride/utils/astquery.h"
 
@@ -1160,11 +1161,69 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
     std::set<std::string> reads;
     std::set<std::string> writes;
     double rate = -1.0;
+    // What its calls act on besides entities: "resource <name>" for each
+    // resource a platformModule declares, "undeclared" for a call with
+    // effects it does not name
+    std::set<std::string> effects;
     int64_t rank = 0;
     bool isSubdomainCall = false;
     std::set<size_t> dependencies;
     std::set<size_t> dependents;
   };
+
+  // A call's effects: those of a platformModule, or of the calls inside a
+  // module. A platformModule that is pure, or that returns values and
+  // declares no resources, has none.
+  std::function<void(const std::shared_ptr<DeclarationNode> &, int,
+                     std::set<std::string> &)>
+      collectEffects = [&](const std::shared_ptr<DeclarationNode> &decl,
+                           int depth, std::set<std::string> &effects) {
+        if (!decl || depth > 4) {
+          return;
+        }
+        if (decl->getEntityType() == "platformModule") {
+          auto pure = decl->getPropertyValue("pure");
+          if (pure && pure->getNodeType() == AST::Switch &&
+              std::static_pointer_cast<ValueNode>(pure)->getSwitchValue()) {
+            return;
+          }
+          auto resources = ResourceResolver::resourceList(decl, "resources");
+          for (const auto &r : resources) {
+            effects.insert("resource " + r);
+          }
+          auto outputs = decl->getPropertyValue("outputs");
+          const bool returnsValues =
+              outputs && (outputs->getNodeType() != AST::List ||
+                          !outputs->getChildren().empty());
+          if (resources.empty() && !returnsValues) {
+            effects.insert("undeclared");
+          }
+          return;
+        }
+        if (decl->getEntityType() != "module") {
+          return;
+        }
+        ScopeStack moduleScope;
+        if (auto entities = decl->getPropertyValue("entities")) {
+          if (entities->getNodeType() == AST::List) {
+            moduleScope.push_back({decl, entities->getChildren()});
+          }
+        }
+        std::function<void(const ASTNode &)> scan = [&](const ASTNode &n) {
+          if (!n) {
+            return;
+          }
+          if (n->getNodeType() == AST::Function) {
+            collectEffects(
+                ASTQuery::findDeclarationForNode(n, moduleScope, m_ctx.tree),
+                depth + 1, effects);
+          }
+          for (const auto &child : n->getChildren()) {
+            scan(child);
+          }
+        };
+        scan(decl->getPropertyValue("streams"));
+      };
 
   std::vector<StreamInfo> streamInfos;
   streamInfos.reserve(streams.size());
@@ -1189,6 +1248,7 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
         if (funcDecl && funcDecl->getEntityType() == "_domainDefinition") {
           info.isSubdomainCall = true;
         }
+        collectEffects(funcDecl, 0, info.effects);
         for (const auto &prop : funcNode->getProperties()) {
           if (prop && prop->getValue()) {
             collectEntityNames(prop->getValue(), nodeNames);
@@ -1231,29 +1291,35 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
     streamInfos.push_back(std::move(info));
   }
 
-  auto isPersistent = [&](const std::string &name) {
-    auto decl = ASTQuery::findDeclarationByName(name, scope, m_ctx.tree);
-    return decl && decl->getCompilerProperty("persistent") != nullptr;
+  // Text order means something (doc/compiler/stream-order-plan.md): a
+  // stream keeps its place relative to every earlier stream it shares an
+  // entity or an effect with. A read below a write sees this tick's value, a
+  // read above it the previous tick's, so for i < j, i runs first when
+  //   - j reads what i writes,
+  //   - j writes what i reads,
+  //   - both write the same entity,
+  //   - both act on the same resource, or both have undeclared effects,
+  //   - either one calls a subdomain.
+  // Every edge points forward, so the graph has no cycles.
+  auto intersects = [](const std::set<std::string> &a,
+                       const std::set<std::string> &b) {
+    for (const auto &x : a) {
+      if (b.count(x)) {
+        return true;
+      }
+    }
+    return false;
   };
 
   for (size_t j = 0; j < streamInfos.size(); ++j) {
     for (size_t i = 0; i < j; ++i) {
-      bool hasDep =
-          streamInfos[i].isSubdomainCall || streamInfos[j].isSubdomainCall;
-      for (const auto &w : streamInfos[i].writes) {
-        if (streamInfos[j].reads.count(w) && !isPersistent(w)) {
-          hasDep = true;
-          break;
-        }
-      }
-      if (!hasDep) {
-        for (const auto &w : streamInfos[i].writes) {
-          if (streamInfos[j].writes.count(w)) {
-            hasDep = true;
-            break;
-          }
-        }
-      }
+      const auto &a = streamInfos[i];
+      const auto &b = streamInfos[j];
+      const bool hasDep = a.isSubdomainCall || b.isSubdomainCall ||
+                          intersects(a.writes, b.reads) ||
+                          intersects(a.reads, b.writes) ||
+                          intersects(a.writes, b.writes) ||
+                          intersects(a.effects, b.effects);
       if (hasDep) {
         streamInfos[j].dependencies.insert(i);
         streamInfos[i].dependents.insert(j);
@@ -1285,11 +1351,8 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
     }
   }
 
-  if (visited < streamInfos.size()) {
-    for (size_t i = 0; i < streamInfos.size(); ++i) {
-      streamInfos[i].rank = static_cast<int64_t>(i);
-    }
-  }
+  assert(visited == streamInfos.size() && "edges only point forward");
+  (void)visited;
 
   for (const auto &info : streamInfos) {
     auto readList = std::make_shared<ListNode>(__FILE__, __LINE__);

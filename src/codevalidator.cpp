@@ -1206,9 +1206,12 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
             }
           }
 
-          if (fnName == "Sleep") {
+          auto decl = ASTQuery::findDeclarationForNode(func, scope, tree);
+          // A module that suspends a domain (Sleep) runs that domain's
+          // sleepModule, which needs its own resources
+          if (CodeAnalysis::suspendsDomain(decl)) {
             std::string targetDom = domName;
-            if (auto domProp = func->getPropertyValue("domain")) {
+            if (auto domProp = CodeAnalysis::suspendedDomain(func, decl)) {
               std::string cand = stripQualifier(ASTQuery::getNodeName(domProp));
               if (allDomains.count(cand)) {
                 targetDom = cand;
@@ -1225,22 +1228,20 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
                 }
               }
             }
-            if (!sleepModDecl) {
-              sleepModDecl =
-                  ASTQuery::findDeclarationByName("__AvrSleepMs", {}, tree);
-            }
             if (sleepModDecl) {
-              checkDeclResources(sleepModDecl, "Sleep", rep, targetDom);
+              checkDeclResources(sleepModDecl, fnName, rep, targetDom);
               if (targetDom != domName) {
-                checkDeclResources(sleepModDecl, "Sleep", rep, domName);
+                checkDeclResources(sleepModDecl, fnName, rep, domName);
               }
             } else if (targetDomDecl && isIsolatedDomain(targetDomDecl)) {
+              // Nothing can suspend it: it has no sleepModule, and it runs
+              // on its own (an interrupt, hardware or a thread), so it is
+              // not a subdomain whose ticks can be counted
               emitError(LangError::MissingDomainResource, rep,
-                        {"Sleep", "_SleepTimer", targetDom});
+                        {fnName, "sleepModule", targetDom});
             }
           }
 
-          auto decl = ASTQuery::findDeclarationForNode(func, scope, tree);
           if (decl) {
             checkDeclResources(decl, displayOp, rep, domName);
             if (visitedCallables.insert(decl.get()).second) {
@@ -1343,7 +1344,8 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
       }
     }
 
-    // Check 32-instruction hardware limit for ExecutionHardware PIO domains
+    // A hardware-executed domain that holds a resource with instruction
+    // memory (a PIO block) must fit in it
     auto execProp = domDecl->getPropertyValue("execution");
     bool isHardwareExec = false;
     if (execProp && execProp->getNodeType() != AST::None) {
@@ -1361,11 +1363,24 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
             stripQualifier(ASTQuery::getNodeName(execProp)) == "ExecutionHardware";
       }
     }
-    if (isHardwareExec && effectiveResources[domName].count("_Pio0")) {
-      static const std::set<std::string> pioInstrModules = {
-          "PioPull",     "PioPush",    "PioShiftOut", "PioShiftIn",
-          "PioSetPins",  "PioDelay",   "PioWaitPin",  "PioIrq",
-          "DigitalOut",  "Led",        "_GpioWrite"};
+    std::string memoryResource;
+    int64_t instructionMemory = 0;
+    if (isHardwareExec) {
+      for (const auto &res : effectiveResources[domName]) {
+        auto resIt = allResources.find(res);
+        if (resIt == allResources.end() || !resIt->second) {
+          continue;
+        }
+        auto mem = resIt->second->getPropertyValue("instructionMemory");
+        if (mem && mem->getNodeType() == AST::Int) {
+          memoryResource = res;
+          instructionMemory =
+              std::static_pointer_cast<ValueNode>(mem)->getIntValue();
+          break;
+        }
+      }
+    }
+    if (!memoryResource.empty()) {
       size_t pioInstrCount = 0;
       auto countPioStream = [&](const std::shared_ptr<StreamNode> &st) {
         if (!st) {
@@ -1383,12 +1398,11 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
         }
         size_t before = pioInstrCount;
         for (const auto &m : chain) {
-          if (m && m->getNodeType() == AST::Function) {
-            std::string fn = stripQualifier(
-                std::static_pointer_cast<FunctionNode>(m)->getName());
-            if (pioInstrModules.count(fn)) {
-              ++pioInstrCount;
-            }
+          if (m && m->getNodeType() == AST::Function &&
+              !CodeAnalysis::pioOperation(
+                   std::static_pointer_cast<FunctionNode>(m), {}, tree)
+                   .empty()) {
+            ++pioInstrCount;
           }
         }
         if (pioInstrCount == before && chain.size() == 2 && chain[1] &&
@@ -1449,9 +1463,10 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
           }
         }
       }
-      if (pioInstrCount > 32) {
+      if (static_cast<int64_t>(pioInstrCount) > instructionMemory) {
         emitError(LangError::PioInstructionOverflow, domDecl,
-                  {domName, std::to_string(pioInstrCount), "_Pio0"});
+                  {domName, std::to_string(pioInstrCount), memoryResource,
+                   std::to_string(instructionMemory)});
       }
     }
   }

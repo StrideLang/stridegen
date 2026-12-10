@@ -949,6 +949,175 @@ Mid2 >> Out2;
   EXPECT_EQ(deps2->getChildren()[0], stream0);
 }
 
+namespace {
+// Resolves the code and returns the streams of the container in the order
+// they run, each named by its last node
+std::vector<std::string> streamRunOrder(const std::string &code,
+                                        const std::string &container,
+                                        ASTNode *treeOut = nullptr) {
+  std::string fileName = "temp_stream_order.stride";
+  {
+    std::ofstream out(fileName);
+    out << code;
+  }
+  ASTNode tree = AST::parseFile(fileName.c_str());
+  if (!tree) {
+    return {"<parse error>"};
+  }
+  tree->addChild(
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
+  ASTFunctions::preprocess(tree);
+  CodeResolver resolver(tree, ASTFunctions::getDefaultStrideRoot());
+  resolver.process();
+  if (treeOut) {
+    *treeOut = tree;
+  }
+
+  ScopeStack scope;
+  auto decl = ASTQuery::findDeclarationByName(container, scope, tree);
+  auto stages = decl ? decl->getCompilerProperty("streamStages") : nullptr;
+  if (!stages) {
+    return {"<no stages>"};
+  }
+  std::vector<std::string> order;
+  for (const auto &stage : stages->getChildren()) {
+    for (const auto &stream : stage->getChildren()) {
+      StreamNodeIterator it(std::static_pointer_cast<StreamNode>(stream));
+      std::string last;
+      while (auto node = it.next()) {
+        last = ASTQuery::getNodeName(node);
+      }
+      order.push_back(last);
+    }
+  }
+  return order;
+}
+} // namespace
+
+// Text order means something: a stream that reads X above the stream that
+// writes it gets the previous tick's X, so the writer may not move above it
+// (doc/compiler/stream-order-plan.md)
+TEST(Resolver, StreamOrderWriterStaysBelowEarlierReader) {
+  std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+signal A { type: Int default: 0 domain: OrderDom }
+signal B { type: Int default: 0 domain: OrderDom }
+signal C { type: Int default: 0 domain: OrderDom }
+signal X { type: Int default: 0 domain: OrderDom }
+signal Y { type: Int default: 0 domain: OrderDom }
+
+A >> B;
+B + X >> C;
+Y >> X;
+)";
+  EXPECT_EQ(streamRunOrder(code, "OrderDom"),
+            (std::vector<std::string>{"B", "C", "X"}));
+}
+
+// Streams that share nothing may still run in any order: here the one with
+// no dependencies runs first
+TEST(Resolver, StreamOrderIndependentStreamsMayMove) {
+  std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+signal A { type: Int default: 0 domain: OrderDom }
+signal B { type: Int default: 0 domain: OrderDom }
+signal C { type: Int default: 0 domain: OrderDom }
+signal D { type: Int default: 0 domain: OrderDom }
+signal E { type: Int default: 0 domain: OrderDom }
+
+A >> B;
+B >> C;
+D >> E;
+)";
+  EXPECT_EQ(streamRunOrder(code, "OrderDom"),
+            (std::vector<std::string>{"B", "E", "C"}));
+}
+
+// A persistent entity (written in part, then read at any index) is still
+// read below its writer in this tick
+TEST(Resolver, StreamOrderPersistentEntityReadBelowWriter) {
+  std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+signal A { type: Int default: 0 domain: OrderDom }
+signal B { type: Int default: 0 domain: OrderDom }
+signal C { type: Int default: 0 domain: OrderDom }
+signal X [2] { type: Int default: 0 domain: OrderDom }
+
+A >> B;
+B >> X[1];
+X[A] >> C;
+)";
+  ASTNode tree;
+  EXPECT_EQ(streamRunOrder(code, "OrderDom", &tree),
+            (std::vector<std::string>{"B", "X", "C"}));
+  ScopeStack scope;
+  auto x = ASTQuery::findDeclarationByName("X", scope, tree);
+  ASSERT_NE(x, nullptr);
+  EXPECT_NE(x->getCompilerProperty("persistent"), nullptr)
+      << "the case needs X to be persistent";
+}
+
+// Platform calls with effects they don't declare keep their text order
+TEST(Resolver, StreamOrderUndeclaredEffectsKeepTextOrder) {
+  std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+platformModule Poke { inputs: [Int] outputs: [] }
+platformModule Nudge { inputs: [Int] outputs: [] }
+signal A { type: Int default: 0 domain: OrderDom }
+signal B { type: Int default: 0 domain: OrderDom }
+signal C { type: Int default: 0 domain: OrderDom }
+
+A >> B;
+B >> Poke();
+C >> Nudge();
+)";
+  EXPECT_EQ(streamRunOrder(code, "OrderDom"),
+            (std::vector<std::string>{"B", "Poke", "Nudge"}));
+}
+
+// Calls on one resource keep their text order; calls on different resources
+// may move
+TEST(Resolver, StreamOrderCallsOnOneResourceKeepTextOrder) {
+  std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+resource _BusA { dependsOn: [] exclusive: off }
+resource _BusB { dependsOn: [] exclusive: off }
+platformModule WriteA { inputs: [Int] outputs: [] resources: [_BusA] }
+platformModule WriteA2 { inputs: [Int] outputs: [] resources: [_BusA] }
+platformModule WriteB { inputs: [Int] outputs: [] resources: [_BusB] }
+signal A { type: Int default: 0 domain: OrderDom }
+signal B { type: Int default: 0 domain: OrderDom }
+signal C { type: Int default: 0 domain: OrderDom }
+signal D { type: Int default: 0 domain: OrderDom }
+
+A >> B;
+B >> WriteA();
+C >> WriteA2();
+D >> WriteB();
+)";
+  EXPECT_EQ(streamRunOrder(code, "OrderDom"),
+            (std::vector<std::string>{"B", "WriteB", "WriteA", "WriteA2"}));
+}
+
+// A pure platform call has no effects to order
+TEST(Resolver, StreamOrderPureCallsMayMove) {
+  std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+platformModule Twice { inputs: [Int] outputs: [Int] pure: on }
+signal A { type: Int default: 0 domain: OrderDom }
+signal B { type: Int default: 0 domain: OrderDom }
+signal C { type: Int default: 0 domain: OrderDom }
+signal D { type: Int default: 0 domain: OrderDom }
+signal E { type: Int default: 0 domain: OrderDom }
+
+A >> B;
+B >> Twice() >> C;
+D >> Twice() >> E;
+)";
+  EXPECT_EQ(streamRunOrder(code, "OrderDom"),
+            (std::vector<std::string>{"B", "E", "C"}));
+}
+
 TEST(Resolver, PlatformPolicyManagerDirect) {
   auto strideroot = ASTFunctions::getDefaultStrideRoot();
   PlatformPolicyManager pm;

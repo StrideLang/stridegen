@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <set>
 #include <sstream>
@@ -741,9 +742,8 @@ ASTNode CodeAnalysis::getNodeDomain(const ASTNode &node,
       if (funcDecl) {
         if (funcDecl->getEntityType() == "platformModule") {
           domainNode = funcDecl->getPropertyValue("domain");
-        } else if (funcDecl->getName() == "Sleep" &&
-                   funcDecl->getEntityType() == "module") {
-          domainNode = func->getPropertyValue("domain");
+        } else if (CodeAnalysis::suspendsDomain(funcDecl)) {
+          domainNode = CodeAnalysis::suspendedDomain(func, funcDecl);
         } else if (funcDecl->getEntityType() == "reaction") {
           domainNode = funcDecl->getPropertyValue("domain");
         } else if (funcDecl->getEntityType() == "_domainDefinition") {
@@ -794,6 +794,105 @@ ASTNode CodeAnalysis::getNodeDomain(const ASTNode &node,
   }
 
   return domainNode;
+}
+
+namespace {
+std::string pioOperationOf(const std::shared_ptr<DeclarationNode> &decl,
+                           const ASTNode &tree, int depth) {
+  if (!decl || depth > 4) {
+    return {};
+  }
+  if (decl->getEntityType() == "platformModule") {
+    auto processing = decl->getPropertyValue("processing");
+    if (!processing || processing->getNodeType() != AST::String) {
+      return {};
+    }
+    std::string text =
+        std::static_pointer_cast<ValueNode>(processing)->getStringValue();
+    const std::string pio = "llvm::pio ";
+    if (auto at = text.find(pio); at != std::string::npos) {
+      std::string op = text.substr(at + pio.size());
+      return op.substr(0, op.find_first_of(" \t,"));
+    }
+    if (text.find("llvm::gpio write") != std::string::npos) {
+      return "set";
+    }
+    return {};
+  }
+  if (decl->getEntityType() != "module") {
+    return {};
+  }
+  ScopeStack scope;
+  if (auto entities = decl->getPropertyValue("entities")) {
+    if (entities->getNodeType() == AST::List) {
+      scope.push_back({decl, entities->getChildren()});
+    }
+  }
+  std::string found;
+  std::function<void(const ASTNode &)> scan = [&](const ASTNode &node) {
+    if (!node || !found.empty()) {
+      return;
+    }
+    if (node->getNodeType() == AST::Function) {
+      auto callee = ASTQuery::findDeclarationForNode(node, scope, tree);
+      found = pioOperationOf(callee, tree, depth + 1);
+      return;
+    }
+    for (const auto &child : node->getChildren()) {
+      scan(child);
+    }
+  };
+  scan(decl->getPropertyValue("streams"));
+  return found;
+}
+} // namespace
+
+std::string CodeAnalysis::pioOperation(const std::shared_ptr<FunctionNode> &call,
+                                       const ScopeStack &scope,
+                                       const ASTNode &tree) {
+  if (!call) {
+    return {};
+  }
+  return pioOperationOf(ASTQuery::findDeclarationForNode(call, scope, tree),
+                        tree, 0);
+}
+
+bool CodeAnalysis::suspendsDomain(
+    const std::shared_ptr<DeclarationNode> &decl) {
+  if (!decl || decl->getEntityType() != "module") {
+    return false;
+  }
+  auto port = decl->getPropertyValue("suspendsDomain");
+  return port && port->getNodeType() != AST::None;
+}
+
+ASTNode
+CodeAnalysis::suspendedDomain(const std::shared_ptr<FunctionNode> &call,
+                              const std::shared_ptr<DeclarationNode> &decl) {
+  if (!call || !suspendsDomain(decl)) {
+    return nullptr;
+  }
+  const std::string portName =
+      ASTQuery::getNodeName(decl->getPropertyValue("suspendsDomain"));
+  auto ports = decl->getPropertyValue("ports");
+  if (!ports || ports->getNodeType() != AST::List) {
+    return nullptr;
+  }
+  for (const auto &child : ports->getChildren()) {
+    if (child->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto port = std::static_pointer_cast<DeclarationNode>(child);
+    if (port->getName() != portName) {
+      continue;
+    }
+    auto name = port->getPropertyValue("name");
+    if (name && name->getNodeType() == AST::String) {
+      return call->getPropertyValue(
+          std::static_pointer_cast<ValueNode>(name)->getStringValue());
+    }
+  }
+  return nullptr;
 }
 
 std::string CodeAnalysis::getNodeDomainName(const ASTNode &node,
@@ -1290,15 +1389,19 @@ int CodeAnalysis::getNodeNumOutputs(const ASTNode &node,
                  ? getTypeNumOutputs(entityDecl, scope, tree, errors)
                  : 1;
     }
-    const auto &propName = member->getPropertyName();
-    if (propName == "size" || propName == "rate" || propName == "domain") {
-      return CodeAnalysis::SIZE_MEMBER_ACCESS;
+    // A member the compiler fills in while compiling (a port's rate, domain
+    // or size: compileTime in the schema) is a constant, not a signal
+    auto resolved = ASTValidation::resolveMemberAccess(node, scope, tree);
+    if (resolved.property &&
+        resolved.property->getNodeType() == AST::Declaration) {
+      auto compileTime = std::static_pointer_cast<DeclarationNode>(
+                             resolved.property)
+                             ->getPropertyValue("compileTime");
+      if (compileTime && compileTime->getNodeType() == AST::Switch &&
+          std::static_pointer_cast<ValueNode>(compileTime)->getSwitchValue()) {
+        return CodeAnalysis::SIZE_MEMBER_ACCESS;
+      }
     }
-    if (propName == "status") {
-      return 1;
-    }
-    std::cerr << "Unknown member access in getNodeNumOutputs() setting size to 1"
-              << std::endl;
     return 1;
   }
   if (node->getNodeType() == AST::Declaration ||
@@ -1954,11 +2057,30 @@ std::string CodeAnalysis::resolveMemberAccessDataType(
   if (!memberAccess) {
     return {};
   }
-  if (memberAccess->getPropertyName() == "size") {
-    return DataTypes::Int;
-  }
-  if (memberAccess->getPropertyName() == "rate") {
-    return DataTypes::Real;
+  // A member the compiler fills in (a port's size or rate) has the data
+  // type of the first literal its schema property allows: an Int literal
+  // for size, a Real literal for rate
+  {
+    // Not owned: the caller holds the node
+    ASTNode member(ASTNode(), memberAccess);
+    auto resolved = ASTValidation::resolveMemberAccess(member, scopeStack, tree);
+    if (!resolved.value && resolved.property &&
+        resolved.property->getNodeType() == AST::Declaration) {
+      auto compileTime = std::static_pointer_cast<DeclarationNode>(
+                             resolved.property)
+                             ->getPropertyValue("compileTime");
+      if (compileTime && compileTime->getNodeType() == AST::Switch &&
+          std::static_pointer_cast<ValueNode>(compileTime)->getSwitchValue()) {
+        for (const auto &type : resolved.types) {
+          if (type == "_IntLiteral") {
+            return DataTypes::Int;
+          }
+          if (type == "_RealLiteral") {
+            return DataTypes::Real;
+          }
+        }
+      }
+    }
   }
   const std::string &entityName = memberAccess->getEntity();
   const std::string &propName = memberAccess->getPropertyName();

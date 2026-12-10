@@ -472,23 +472,19 @@ TickCount + 1 >> TickCount;
   CodeValidator validator(tree);
   EXPECT_FALSE(validator.isValid());
 
-  bool foundTimer0Error = false;
-  bool foundUsart0Error = false;
+  // The interrupt domain has no sleepModule, and nothing else can suspend it
+  bool foundSleepError = false;
   for (const auto &err : validator.getErrors()) {
     if (err.type == LangError::MissingDomainResource &&
         err.errorTokens.size() >= 3) {
       if (err.errorTokens[0] == "Sleep" &&
-          err.errorTokens[1] == "_AvrTimer0" &&
+          err.errorTokens[1] == "sleepModule" &&
           err.errorTokens[2] == "AvrTimer1IsrDomain") {
-        foundTimer0Error = true;
-      }
-      if (err.errorTokens[0] == "PrintLn" &&
-          err.errorTokens[1] == "_AvrUsart0") {
-        foundUsart0Error = true;
+        foundSleepError = true;
       }
     }
   }
-  EXPECT_TRUE(foundTimer0Error);
+  EXPECT_TRUE(foundSleepError);
   std::remove(tempFile.c_str());
 }
 
