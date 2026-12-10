@@ -28,6 +28,7 @@
 
 #include "stride/stridegen/codeanalysis.hpp"
 #include "stride/stridegen/coderesolver.hpp"
+#include "stride/stridegen/streamorder.hpp"
 #include "stride/parser/functionnode.h"
 #include "stride/parser/generatorrangenode.h"
 #include "stride/parser/listnode.h"
@@ -1097,6 +1098,77 @@ D >> WriteB();
 )";
   EXPECT_EQ(streamRunOrder(code, "OrderDom"),
             (std::vector<std::string>{"B", "WriteB", "WriteA", "WriteA2"}));
+}
+
+// --show-order's report: run order, source lines, reads and writes, and
+// the text position of a stream the scheduler moved
+TEST(Resolver, StreamOrderReport) {
+  std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+signal A { type: Int default: 0 domain: OrderDom }
+signal B { type: Int default: 0 domain: OrderDom }
+signal C { type: Int default: 0 domain: OrderDom }
+signal D { type: Int default: 0 domain: OrderDom }
+signal E { type: Int default: 0 domain: OrderDom }
+
+A >> B;
+B >> C;
+D >> E;
+)";
+  ASTNode tree;
+  ASSERT_EQ(streamRunOrder(code, "OrderDom", &tree),
+            (std::vector<std::string>{"B", "E", "C"}));
+  const std::string report = StreamOrder::report(tree);
+  EXPECT_NE(report.find("domain OrderDom"), std::string::npos) << report;
+  EXPECT_NE(report.find("1. line 9: A >> B;"), std::string::npos) << report;
+  EXPECT_NE(report.find("2. line 11: D >> E;   [written 3rd]"),
+            std::string::npos)
+      << report;
+  EXPECT_NE(report.find("3. line 10: B >> C;   [written 2nd]"),
+            std::string::npos)
+      << report;
+  EXPECT_NE(report.find("reads: B   writes: C"), std::string::npos) << report;
+}
+
+// --warn-order: a read above the write gets the previous tick's value, and
+// of two writers the one below wins; a stream that reads what it writes
+// itself (an accumulator) is not a previous-tick read
+TEST(Resolver, StreamOrderWarnings) {
+  std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+signal B { type: Int default: 0 domain: OrderDom }
+signal C { type: Int default: 0 domain: OrderDom }
+signal X { type: Int default: 0 domain: OrderDom }
+signal Count { type: Int default: 0 domain: OrderDom }
+
+1 >> B;
+B + X >> C;
+5 >> X;
+2 >> C;
+Count >> D;
+Count + 1 >> Count;
+1 >> Arr[0];
+2 >> Arr[1];
+3 >> F;
+F >> G;
+4 >> F;
+signal D { type: Int default: 0 domain: OrderDom }
+signal F { type: Int default: 0 domain: OrderDom }
+signal G { type: Int default: 0 domain: OrderDom }
+signal Arr[2] { type: Int default: 0 domain: OrderDom }
+)";
+  ASTNode tree;
+  streamRunOrder(code, "OrderDom", &tree);
+  const auto warnings = StreamOrder::warnings(tree);
+  ASSERT_EQ(warnings.size(), 2u);
+  EXPECT_EQ(warnings[0].type, LangError::PreviousTickRead);
+  EXPECT_EQ(warnings[0].severity, LangError::Warning);
+  EXPECT_EQ(warnings[0].lineNumber, 9);
+  EXPECT_EQ(warnings[0].errorTokens,
+            (std::vector<std::string>{"X", "10"}));
+  EXPECT_EQ(warnings[1].type, LangError::SeveralWriters);
+  EXPECT_EQ(warnings[1].lineNumber, 11);
+  EXPECT_EQ(warnings[1].errorTokens, (std::vector<std::string>{"C", "9"}));
 }
 
 // A pure platform call has no effects to order
