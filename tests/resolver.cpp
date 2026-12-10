@@ -1171,6 +1171,144 @@ signal Arr[2] { type: Int default: 0 domain: OrderDom }
   EXPECT_EQ(warnings[1].errorTokens, (std::vector<std::string>{"C", "9"}));
 }
 
+namespace {
+// The warnings of one type, in the order found
+std::vector<LangError> warningsOfType(const std::vector<LangError> &all,
+                                      LangError::ErrorType type) {
+  std::vector<LangError> some;
+  for (const auto &warning : all) {
+    if (warning.type == type) {
+      some.push_back(warning);
+    }
+  }
+  return some;
+}
+} // namespace
+
+// A reaction runs where its stream is (state_machines.md section 4): a
+// trigger set below it is cleared before it runs again, and what it reads
+// that a later stream writes is the previous tick's value
+TEST(Resolver, StreamOrderReactionWarnings) {
+  std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+trigger Fire { domain: OrderDom }
+switch Go { domain: OrderDom default: off }
+signal Step { type: Int default: 0 domain: OrderDom }
+signal Runs { type: Int default: 0 domain: OrderDom }
+signal Val { type: Int default: 0 domain: OrderDom }
+signal Seen { type: Int default: 0 domain: OrderDom }
+reaction Count { streams: [ Runs + 1 >> Runs; ] domain: OrderDom }
+reaction Look { streams: [ Val >> Seen; ] domain: OrderDom }
+Fire >> Count();
+Go >> Look();
+[Step, 2] >> Equal() >> Fire;
+5 >> Val;
+Fire >> Count();
+Idx * 2 >> Doubled;
+on >> Flags[Idx];
+Idx + 1 >> Idx;
+signal Idx { type: Int default: 0 domain: OrderDom }
+signal Doubled { type: Int default: 0 domain: OrderDom }
+switch Flags[4] { domain: OrderDom default: off }
+)";
+  ASTNode tree;
+  streamRunOrder(code, "OrderDom", &tree);
+  const auto warnings = StreamOrder::warnings(tree);
+  const auto trigger = warningsOfType(warnings, LangError::TriggerSetBelow);
+  ASSERT_EQ(trigger.size(), 1u);
+  EXPECT_EQ(trigger[0].lineNumber, 11);
+  EXPECT_EQ(trigger[0].errorTokens, (std::vector<std::string>{"Fire", "13"}));
+  const auto previous = warningsOfType(warnings, LangError::PreviousTickRead);
+  ASSERT_EQ(previous.size(), 1u);
+  EXPECT_EQ(previous[0].lineNumber, 12);
+  EXPECT_EQ(previous[0].errorTokens, (std::vector<std::string>{"Val", "14"}));
+}
+
+// The state machine warnings of step 5 (state_machines.md section 4)
+TEST(Resolver, StreamOrderStateMachineWarnings) {
+  std::string code = R"(
+_domainDefinition SmDom { rate: 100 stateMachines: [Machine] }
+signal Count { type: Int default: 0 domain: SmDom }
+signal Level { type: Int default: 0 domain: SmDom }
+switch Ready { domain: SmDom default: off }
+switch Armed { domain: SmDom default: off }
+switch Done { domain: SmDom default: off }
+switch ChildFlag { domain: SmDom default: off }
+switch ParentSeen { domain: SmDom default: off }
+switch High { domain: SmDom default: off }
+state Machine { initialState: Idle states: [Idle, Busy, Parent] }
+state Idle {
+    onProcess: [
+        [Count, 3] >> GreaterOrEqual() >> Ready;
+        Count + 1 >> Count;
+    ]
+    transitions: [
+        transition ToBusy { guard: Ready triggerOnGuard: on targetState: Busy
+                            onTransition: [ on >> Armed; ] },
+        transition AlsoBusy { guard: Ready targetState: Busy }
+    ]
+}
+state Busy {
+    updateGuard: [ [Level, 2] >> Greater() >> High; ]
+    onEntry: [ on >> Done; ]
+    onProcess: [ [Level, 5] >> Greater() >> High; ]
+    transitions: [
+        transition Finish { guard: Done triggerOnGuard: on targetState: Idle },
+        transition Launch { guard: Armed triggerOnGuard: on targetState: Parent },
+        transition Up { guard: High targetState: Idle }
+    ]
+}
+state Parent {
+    initialState: Child
+    states: [Child]
+    updateGuard: [ ChildFlag >> ParentSeen; ]
+}
+state Child {
+    updateGuard: [ on >> ChildFlag; ]
+}
+)";
+  ASTNode tree;
+  streamRunOrder(code, "SmDom", &tree);
+  ASSERT_TRUE(tree);
+  const auto warnings = StreamOrder::warnings(tree);
+
+  // Guards run before onProcess; High is computed in updateGuard as well,
+  // so only Ready is reported
+  const auto process = warningsOfType(warnings, LangError::GuardBeforeProcess);
+  ASSERT_EQ(process.size(), 1u);
+  EXPECT_EQ(process[0].lineNumber, 14);
+  EXPECT_EQ(process[0].errorTokens,
+            (std::vector<std::string>{"Ready", "Idle", "ToBusy", "18"}));
+
+  // Done from Busy's onEntry and Armed from ToBusy's onTransition reach
+  // Finish's and Launch's guards a tick later
+  const auto entry =
+      warningsOfType(warnings, LangError::GuardSeesEntryNextTick);
+  ASSERT_EQ(entry.size(), 2u);
+  std::set<std::string> entered;
+  for (const auto &warning : entry) {
+    entered.insert(warning.errorTokens[0] + " " + warning.errorTokens[1] +
+                   " " + warning.errorTokens[2]);
+  }
+  EXPECT_EQ(entered, (std::set<std::string>{
+                         "Armed onTransition of ToBusy Launch",
+                         "Done onEntry of Busy Finish"}));
+
+  // Parent's updateGuard runs before Child's
+  const auto parent =
+      warningsOfType(warnings, LangError::ParentGuardReadsChild);
+  ASSERT_EQ(parent.size(), 1u);
+  EXPECT_EQ(parent[0].errorTokens,
+            (std::vector<std::string>{"ChildFlag", "Parent", "Child", "39"}));
+
+  // ToBusy and AlsoBusy have the same guard: a note, not a warning
+  const auto same = warningsOfType(warnings, LangError::SameGuard);
+  ASSERT_EQ(same.size(), 1u);
+  EXPECT_EQ(same[0].severity, LangError::Info);
+  EXPECT_EQ(same[0].errorTokens,
+            (std::vector<std::string>{"ToBusy", "AlsoBusy", "20", "Idle"}));
+}
+
 // A pure platform call has no effects to order
 TEST(Resolver, StreamOrderPureCallsMayMove) {
   std::string code = R"(
