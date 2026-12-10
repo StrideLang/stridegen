@@ -331,8 +331,23 @@ std::vector<Op> operations(const HardwareResolver &resolver,
   }
   std::vector<Op> ops;
   for (const auto &op : plan.operations) {
-    ops.push_back({op.kind == ClockOperation::Kind::Modify ? 'M' : 'W',
-                   op.address, op.mask, op.value});
+    switch (op.kind) {
+    case ClockOperation::Kind::Modify:
+      ops.push_back({'M', op.address, op.mask, op.value});
+      break;
+    case ClockOperation::Kind::Wait:
+      ops.push_back({'W', op.address, op.mask, op.value});
+      break;
+    case ClockOperation::Kind::TimedWrite:
+      ops.push_back({'T', op.address, op.unlock, op.value});
+      break;
+    case ClockOperation::Kind::Delay:
+      ops.push_back({'D', 0, 0, uint64_t(op.cycles)});
+      break;
+    case ClockOperation::Kind::Call:
+      ops.push_back({'C', 0, 0, 0});
+      break;
+    }
   }
   return ops;
 }
@@ -343,6 +358,12 @@ Op M(int64_t address, uint64_t clear, uint64_t set) {
 Op W(int64_t address, uint64_t mask, uint64_t value) {
   return {'W', address, mask, value};
 }
+// A timed write: unlock, then value.
+Op T(int64_t address, uint64_t unlock, uint64_t value) {
+  return {'T', address, unlock, value};
+}
+Op D(uint64_t cycles) { return {'D', 0, 0, cycles}; }
+Op C() { return {'C', 0, 0, 0}; }
 
 bool contains(const std::vector<Op> &ops, const Op &op) {
   return std::find(ops.begin(), ops.end(), op) != ops.end();
@@ -1364,4 +1385,190 @@ TEST(ClockTree, Rp2CoreVoltageGoesToTheSdk) {
   EXPECT_NE(tooFast.error.find("ClkSys is 300 MHz, above its max of 200 MHz"),
             std::string::npos)
       << tooFast.error;
+}
+
+namespace {
+
+// A made-up chip for the steps beyond writes and waits: a crystal with an
+// enable bit but no ready bit (it needs a delay), and a core divider in a
+// protected register (it needs a timed write).
+const char *kStepChip = R"(
+import ClockTree
+device StepChip {
+    overlays: CortexM4
+    coreClock: Core
+    clockTree: [
+        oscillator Rc { frequency: 8000000 },
+        crystalInput Xt { enableBit: { register: 0x1000 bit: 0 } },
+        mux Sysclk {
+            inputs: [Rc, Xt]
+            selectField: clockField { register: 0x1008 shift: 0 width: 1 encode: [0, 1] }
+        },
+        divider Core {
+            input: Sysclk
+            max: 16000000
+            divide: clockField { values: [1, 2, 4] encode: [0, 1, 2] register: 0x1010 shift: 0 width: 2 }
+        }
+    ]
+    clockSettings: [
+        clockSetting Sysclk { select: Rc },
+        clockSetting Core { divide: 2 }
+    ]
+}
+)";
+
+} // namespace
+
+// timedWrite (a protected register), delay (an oscillator without a ready
+// bit) and callDriver (the framework's code), and how the order checks see
+// them.
+TEST(ClockTree, StepsBeyondWritesAndWaits) {
+  Rigs rigs;
+  rigs.file("StepChip", kStepChip);
+  auto board = [&](const std::string &name, const std::string &select,
+                   const std::string &steps) {
+    rigs.add(name, "StepChip",
+             "clockTree: [crystalInput Xt { frequency: 8000000 }]\n"
+             "clockSettings: [clockSetting Sysclk { select: " +
+                 select + " }]\nclockSequence: [" + steps + "]");
+  };
+  const std::string timed = "timedWrite { nodes: [Core] unlock: 0x80 within: 4 }";
+  const std::string select = "selectInput { node: Sysclk }";
+  const std::string driver =
+      "callDriver { function: \"start_xt\" nodes: [Xt] }";
+  board("Timed", "Rc", timed + ", " + select);
+  board("Delayed", "Xt",
+        "startClock { node: Xt }, delay { us: 1000 }, " + timed + ", " + select);
+  board("Cycles", "Rc", "delay { cycles: 250 }, " + timed + ", " + select);
+  board("Driver", "Xt", driver + ", " + timed + ", " + select);
+  board("LateDriver", "Xt", timed + ", " + select + ", " + driver);
+  board("WrongRegister", "Rc",
+        "timedWrite { register: 0x2000 nodes: [Core] unlock: 0x80 within: 4 }, " +
+            select);
+  board("BothDelays", "Rc", "delay { cycles: 5 us: 5 }, " + timed + ", " + select);
+  board("BadFunction", "Rc",
+        "callDriver { function: \"start xt\" }, " + timed + ", " + select);
+  board("NoWindow", "Rc",
+        "timedWrite { nodes: [Core] unlock: 0x80 within: 0 }, " + select);
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  std::string error;
+  // Core / 2: CLKPS-like code 1 after the unlock, as whole-register writes.
+  EXPECT_EQ(operations(resolver, "Timed", error),
+            (std::vector<Op>{T(0x1010, 0x80, 0x1), M(0x1008, 0x1, 0x0)}))
+      << error;
+  // 1000 us counted at Core's max of 16 MHz, never less than asked.
+  EXPECT_EQ(operations(resolver, "Delayed", error),
+            (std::vector<Op>{M(0x1000, 0, 0x1), D(16000), T(0x1010, 0x80, 0x1),
+                             M(0x1008, 0x1, 0x1)}))
+      << error;
+  EXPECT_EQ(operations(resolver, "Cycles", error),
+            (std::vector<Op>{D(250), T(0x1010, 0x80, 0x1), M(0x1008, 0x1, 0x0)}))
+      << error;
+  // The driver starts Xt, so no startClock is needed for it.
+  EXPECT_EQ(operations(resolver, "Driver", error),
+            (std::vector<Op>{C(), T(0x1010, 0x80, 0x1), M(0x1008, 0x1, 0x1)}))
+      << error;
+
+  auto expectError = [&](const std::string &name, const std::string &text) {
+    std::string message;
+    auto ops = operations(resolver, name, message);
+    EXPECT_TRUE(ops.empty()) << name;
+    EXPECT_NE(message.find(text), std::string::npos) << name << ": " << message;
+  };
+  expectError("LateDriver", "selectInput Sysclk runs from Xt before "
+                            "callDriver start_xt sets it up; move it after");
+  expectError("WrongRegister",
+              "timedWrite writes 0x2000, but Core's field is at 0x1010");
+  expectError("BothDelays", "delay needs cycles: or us:, not both");
+  expectError("BadFunction", "callDriver needs function: the name of a C "
+                             "function, not 'start xt'");
+  expectError("NoWindow", "timedWrite needs within:");
+}
+
+// The AVR prescaler is written at start-up, so a project's Clkpr setting
+// takes effect, whatever CKDIV8 left in CLKPR.
+TEST(ClockTree, AvrPrescalerIsWrittenAtStartUp) {
+  Rigs rigs;
+  rigs.add("SlowUno", "ArduinoUno",
+           "clockSettings: [clockSetting Clkpr { divide: 8 }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+  std::string error;
+  EXPECT_EQ(operations(resolver, "ArduinoUno", error),
+            (std::vector<Op>{T(0x61, 0x80, 0x0)}))
+      << error;
+  EXPECT_EQ(operations(resolver, "ArduinoMega2560", error),
+            (std::vector<Op>{T(0x61, 0x80, 0x0)}))
+      << error;
+  EXPECT_EQ(operations(resolver, "SlowUno", error),
+            (std::vector<Op>{T(0x61, 0x80, 0x3)}))
+      << error;
+  EXPECT_EQ(evaluate(resolver, "SlowUno").coreHz, 2000000);
+}
+
+// The CKSEL fuses are read and checked against the settings, never
+// written: each code picks an input, and a crystal mode a frequency range.
+TEST(ClockTree, AvrFusesAreChecked) {
+  Rigs rigs;
+  rigs.add("RcUno", "ArduinoUno",
+           "clockSettings: [clockSetting SystemClock { select: Rc8 }]");
+  rigs.add("ClockedUno", "ArduinoUno",
+           "clockTree: [crystalInput Xtal { bypass: on }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+  std::string error;
+  auto check = [&](const std::string &name, uint8_t lfuse) {
+    auto hw = resolver.resolve("", name, &error);
+    EXPECT_TRUE(hw.has_value()) << error;
+    if (!hw) {
+      return std::string("no hardware");
+    }
+    const auto fuses = clockFuses(*hw);
+    EXPECT_EQ(fuses.size(), 1u) << name;
+    if (fuses.size() != 1) {
+      return std::string("no fuse");
+    }
+    EXPECT_EQ(fuses[0].fuse, "lfuse");
+    EXPECT_EQ(fuses[0].mux, "SystemClock");
+    return checkClockFuse(*hw, evaluateClockTree(*hw), fuses[0], lfuse);
+  };
+
+  // An Uno as shipped: 0xFF, the low-power crystal oscillator for 8 to 16
+  // MHz. The full-swing oscillator (0xF7) suits its 16 MHz crystal too.
+  EXPECT_EQ(check("ArduinoUno", 0xFF), "");
+  EXPECT_EQ(check("ArduinoUno", 0xF7), "");
+  EXPECT_EQ(check("ArduinoMega2560", 0xFF), "");
+  // CKDIV8 (bit 7) doesn't matter: the start-up writes CLKPR.
+  EXPECT_EQ(check("ArduinoUno", 0x7F), "");
+  EXPECT_EQ(check("RcUno", 0xE2), "");
+
+  auto expectError = [&](const std::string &name, uint8_t lfuse,
+                         const std::string &text) {
+    const std::string message = check(name, lfuse);
+    EXPECT_NE(message.find(text), std::string::npos)
+        << name << " " << int(lfuse) << ": " << message;
+    EXPECT_NE(message.find("never writes fuses"), std::string::npos) << message;
+  };
+  expectError("ArduinoUno", 0xE2,
+              "ArduinoUno: the chip's lfuse is 0xE2, so CKSEL is 0x2, which "
+              "runs SystemClock from Rc8 (calibrated internal RC oscillator), "
+              "but the clock settings run it from Xtal");
+  expectError("ArduinoUno", 0xE2,
+              "or set clockSetting SystemClock { select: Rc8 }");
+  expectError("RcUno", 0xFF, "runs SystemClock from Xtal (low-power crystal "
+                             "oscillator, 8 to 16 MHz), but the clock settings "
+                             "run it from Rc8");
+  expectError("ArduinoUno", 0xFD,
+              "which is for Xtal (low-power crystal oscillator, 3 to 8 MHz) "
+              "from 3 MHz to 8 MHz, but Xtal runs at 16 MHz");
+  expectError("ArduinoUno", 0xF0,
+              "which is for Xtal (external clock), but Xtal has a crystal "
+              "(bypass: off)");
+  expectError("ClockedUno", 0xFF, "but Xtal takes a clock signal (bypass: on)");
+  expectError("ArduinoUno", 0xF1,
+              "CKSEL is 0x1, which runs SystemClock from nothing its clock "
+              "tree describes");
+  EXPECT_EQ(check("ClockedUno", 0xF0), "");
 }

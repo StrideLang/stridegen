@@ -142,14 +142,45 @@ peripheralClock(const ResolvedHardware &hw, const ClockTreeResult &tree,
                 const std::map<std::string, int64_t> &uses = {});
 
 // One operation of starting the clocks.
+//   Modify:     a read-modify-write of address: clear mask, then set value.
+//   Wait:       poll address until (it & mask) == value.
+//   TimedWrite: write unlock to address, then value, the second within
+//               cycles of the first (AVR CLKPR: CLKPCE, then the prescaler
+//               within 4 cycles). Whole-register writes, back to back.
+//   Delay:      spin for at least cycles core clock cycles.
+//   Call:       call the framework's C function `function` (no arguments).
 struct ClockOperation {
-  enum class Kind { Modify, Wait };
+  enum class Kind { Modify, Wait, TimedWrite, Delay, Call };
   Kind kind = Kind::Modify;
   int64_t address = 0;
   uint64_t mask = 0;  // Modify: the bits cleared; Wait: the bits read
-  uint64_t value = 0; // Modify: the bits then set; Wait: what they must read
+  uint64_t value = 0; // Modify: the bits then set; Wait: what they must read;
+                      // TimedWrite: the second write
   std::string reason; // "MainPll: on"
+  uint64_t unlock = 0;  // TimedWrite: the first write
+  int64_t cycles = 0;   // TimedWrite: the window; Delay: how long
+  std::string function; // Call
 };
+
+// A fuse that picks a clock (AVR CKSEL): the fuse byte a programmer reads,
+// the field in it, and which input of which mux each code selects.
+struct ClockFuse {
+  std::string fuse; // the programmer's name for the byte: "lfuse"
+  std::string mux;  // SystemClock
+  int shift = 0;
+  int width = 0;
+};
+
+// The fuses the hardware's clock tree reads (mux { fuseField: }).
+std::vector<ClockFuse> clockFuses(const ResolvedHardware &hw);
+
+// Checks a fuse byte read from the chip against the evaluated tree: the code
+// in its field must be one the mux's fuseField lists for the input the
+// settings select, for that input's frequency and bypass. "" when it
+// matches, else why not, naming the fuse, the code and what it selects.
+std::string checkClockFuse(const ResolvedHardware &hw,
+                           const ClockTreeResult &tree, const ClockFuse &fuse,
+                           uint8_t value);
 
 // A compile definition for the library that starts the clocks (pico-sdk's
 // SYS_CLK_HZ), from an sdkDefine step.
@@ -180,7 +211,9 @@ struct ClockStartPlan {
 // Every regulator's level is entered (setPowerLevel, or an sdkDefine for an
 // SDK that sets it), before any step that changes a clock whose ratings
 // depend on the level, and a level's finish steps are taken
-// (finishPowerLevel), after setPowerLevel.
+// (finishPowerLevel), after setPowerLevel. A timedWrite writes the nodes it
+// lists and a callDriver starts and writes the nodes it lists, for these
+// checks.
 ClockStartPlan planClockStart(const ResolvedHardware &hw,
                               const ClockTreeResult &tree);
 
