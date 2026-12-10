@@ -83,6 +83,11 @@ struct ClockTreeResult {
   // What the build should say but not stop for: the core clock comes
   // through a crystal fitted only on a condition.
   std::vector<std::string> warnings;
+  // When the hardware gives clockRequests: the solver chose the settings,
+  // and these are they, one "clockSetting <Node> { ... }" per node in
+  // clockTree order, as a layer writes them (clockSettingsText).
+  bool solved = false;
+  std::vector<std::string> settings;
 
   const ClockNode *node(const std::string &name) const;
   std::optional<int64_t> hz(const std::string &name) const;
@@ -106,7 +111,23 @@ bool hasClockTree(const ResolvedHardware &hw);
 // regulator's power level: the one its clockSetting names, else the lowest
 // whose ratings (clockRating { level: }) hold for every node, and fails,
 // naming the node that rules out each level, when none does.
+//
+// When the hardware gives clockRequests (clockRequest { node: Hclk
+// frequency: max }, clockRequest { node: PllQ frequency: 48000000
+// tolerance: 2500 }), the settings are first chosen to meet them. The
+// clockSettings of the layer that gives the requests, and of the layers
+// above it, stay as they are; those of the layers below (the device's and
+// board's defaults) are free. The console's clockNeeds count as requests
+// too. Of the settings the evaluator accepts, the best misses the requests
+// least, then runs each max request fastest, then has the highest PLL
+// phase-detector input (the least jitter), then the lowest power level, then
+// changes the fewest settings. Nodes nothing needs are turned off when they
+// have an enableBit. It fails when no settings meet the requests, naming the
+// closest. The result is cached: a build asks for the same tree often.
 ClockTreeResult evaluateClockTree(const ResolvedHardware &hw);
+
+// A solved tree's settings as a clockSettings list to paste into a layer.
+std::string clockSettingsText(const ClockTreeResult &tree);
 
 // The core clock every backend and pass uses (F_CPU, PlatformClockFrequency,
 // SysTick): the clock tree's coreClock when the hardware has a tree, else its

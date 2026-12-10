@@ -1572,3 +1572,271 @@ TEST(ClockTree, AvrFusesAreChecked) {
               "tree describes");
   EXPECT_EQ(check("ClockedUno", 0xF0), "");
 }
+
+namespace {
+
+// A made-up chip for the solver: an RC oscillator and an optional crystal
+// into a PLL, a PLL output divider, a system mux and a core divider, and a
+// regulator whose Low level limits the VCO and the core. Its defaults make
+// 24 MHz: Rc / 2 * 12 = a 48 MHz VCO, / 2.
+const char *kSolverChip = R"(
+import ClockTree
+device SolverChip {
+    overlays: CortexM4
+    coreClock: Core
+    clockTree: [
+        oscillator Rc { frequency: 8000000 accuracy: 20000 },
+        crystalInput Xt { enableBit: { register: 0x1000 bit: 0 } },
+        mux PllIn {
+            inputs: [Rc, Xt]
+            selectField: clockField { register: 0x1004 shift: 0 width: 1 encode: [0, 1] }
+        },
+        pll Pll {
+            input: PllIn
+            refDivider: clockField { min: 1 max: 4 register: 0x1004 shift: 4 width: 3 }
+            multiplier: clockField { min: 4 max: 16 register: 0x1004 shift: 8 width: 5 }
+            vcoIn: { min: 2000000 max: 8000000 }
+            vcoOut: { min: 32000000 max: 128000000 }
+            ratings: [clockRating { level: Low max: 64000000 }]
+            enableBit: { register: 0x1000 bit: 4 }
+        },
+        divider PllOut {
+            input: Pll
+            divide: clockField { values: [1, 2, 4, 8] encode: [0, 1, 2, 3] register: 0x1004 shift: 16 width: 2 }
+        },
+        mux Sysclk {
+            inputs: [Rc, PllOut]
+            selectField: clockField { register: 0x1008 shift: 0 width: 1 encode: [0, 1] }
+        },
+        divider Core {
+            input: Sysclk
+            max: 48000000
+            ratings: [clockRating { level: Low max: 24000000 }]
+            divide: clockField { values: [1, 2] encode: [0, 1] register: 0x1008 shift: 4 width: 1 }
+        },
+        regulator Vreg {
+            selectField: clockField { register: 0x100C shift: 0 width: 1 }
+            levels: [powerLevel Low { value: 0 }, powerLevel High { value: 1 }]
+        }
+    ]
+    clockSettings: [
+        clockSetting PllIn { select: Rc },
+        clockSetting Pll { refDivider: 2 multiplier: 12 },
+        clockSetting PllOut { divide: 2 },
+        clockSetting Sysclk { select: PllOut },
+        clockSetting Core { divide: 1 }
+    ]
+}
+)";
+
+int64_t factorOf(const ClockTreeResult &tree, const std::string &node,
+                 const std::string &key) {
+  const ClockNode *n = tree.node(node);
+  if (!n) {
+    return -1;
+  }
+  auto it = n->factors.find(key);
+  return it == n->factors.end() ? -1 : it->second;
+}
+
+} // namespace
+
+// The solver on a made-up chip: what it ranks first, what the project fixes,
+// and what it can't meet.
+TEST(ClockTree, SolverMeetsRequests) {
+  Rigs rigs;
+  rigs.file("SolverChip", kSolverChip);
+  auto rig = [&](const std::string &name, const std::string &requests,
+                 const std::string &more = "") {
+    rigs.add(name, "SolverChip",
+             "clockRequests: [" + requests + "]\n" + more);
+  };
+  rig("Fastest", "clockRequest { node: Core frequency: max }");
+  rig("Quarter", "clockRequest { node: Core frequency: 24000000 }");
+  rig("Fixed", "clockRequest { node: Core frequency: max }",
+      "clockSettings: [clockSetting Pll { refDivider: 2 }]");
+  rig("Unmeetable", "clockRequest { node: Core frequency: 23000000 }");
+  rig("Accurate",
+      "clockRequest { node: Core frequency: 24000000 tolerance: 10000 }",
+      "clockTree: [crystalInput Xt { frequency: 12000000 }]");
+  rig("Inaccurate",
+      "clockRequest { node: Core frequency: 24000000 tolerance: 10000 }",
+      "clockTree: [crystalInput Xt { frequency: 12000000 }]\n"
+      "clockSettings: [clockSetting PllIn { select: Rc }]");
+  rig("Nowhere", "clockRequest { node: Vreg frequency: max }");
+  rig("NoFrequency", "clockRequest { node: Core }");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  // As fast as Core's 48 MHz max allows. The 8 MHz phase-detector input
+  // (refDivider 1) has the least jitter; of the ways to make 48 MHz from it,
+  // the one that changes the fewest settings. Core above 24 MHz needs High.
+  // Xt is needed by nothing, so it is turned off.
+  auto fastest = evaluate(resolver, "Fastest");
+  ASSERT_TRUE(fastest.ok) << fastest.error;
+  EXPECT_TRUE(fastest.solved);
+  EXPECT_EQ(fastest.coreHz, 48000000);
+  EXPECT_EQ(fastest.node("Pll")->referenceHz, 8000000);
+  EXPECT_EQ(factorOf(fastest, "Pll", "multiplier"), 12);
+  EXPECT_EQ(factorOf(fastest, "PllOut", "divide"), 2);
+  EXPECT_EQ(fastest.node("Vreg")->selected, "High");
+  EXPECT_FALSE(fastest.hz("Xt").has_value());
+  EXPECT_EQ(clockSettingsText(fastest),
+            "clockSettings: [\n"
+            "    clockSetting Xt { enable: off },\n"
+            "    clockSetting PllIn { select: Rc },\n"
+            "    clockSetting Pll { refDivider: 1 multiplier: 12 },\n"
+            "    clockSetting PllOut { divide: 2 },\n"
+            "    clockSetting Sysclk { select: PllOut },\n"
+            "    clockSetting Core { divide: 1 }\n"
+            "]");
+
+  // 24 MHz: again from an 8 MHz input, and of those, a 48 MHz VCO, which
+  // the Low level runs; a 96 MHz one would need High.
+  auto quarter = evaluate(resolver, "Quarter");
+  ASSERT_TRUE(quarter.ok) << quarter.error;
+  EXPECT_EQ(quarter.coreHz, 24000000);
+  EXPECT_EQ(quarter.node("Pll")->referenceHz, 8000000);
+  EXPECT_EQ(quarter.hz("Pll"), 48000000);
+  EXPECT_EQ(quarter.node("Vreg")->selected, "Low");
+
+  // The rig's refDivider stays: 4 MHz in, so a 48 MHz VCO, undivided.
+  auto fixed = evaluate(resolver, "Fixed");
+  ASSERT_TRUE(fixed.ok) << fixed.error;
+  EXPECT_EQ(fixed.coreHz, 48000000);
+  EXPECT_EQ(factorOf(fixed, "Pll", "refDivider"), 2);
+  EXPECT_EQ(factorOf(fixed, "Pll", "multiplier"), 12);
+  EXPECT_EQ(factorOf(fixed, "PllOut", "divide"), 1);
+
+  // 23 MHz is prime, and no factors within the limits make it.
+  auto unmeetable = evaluate(resolver, "Unmeetable");
+  EXPECT_FALSE(unmeetable.ok);
+  EXPECT_NE(unmeetable.error.find("Unmeetable: no clock settings meet the clock "
+                                  "requests. The closest: Core is "),
+            std::string::npos)
+      << unmeetable.error;
+  EXPECT_NE(unmeetable.error.find("but clockRequest Core asks for 23 MHz "
+                                  "exactly, with clockSetting"),
+            std::string::npos)
+      << unmeetable.error;
+
+  // Rc's 20000 ppm is too loose for 10000 ppm, so the crystal feeds the
+  // PLL: 12 MHz / 2 * 8 = 48 MHz, / 2.
+  auto accurate = evaluate(resolver, "Accurate");
+  ASSERT_TRUE(accurate.ok) << accurate.error;
+  EXPECT_EQ(accurate.node("PllIn")->selected, "Xt");
+  EXPECT_EQ(accurate.coreHz, 24000000);
+  EXPECT_EQ(accurate.node("Pll")->referenceHz, 6000000);
+
+  // ... unless the rig keeps Rc.
+  auto inaccurate = evaluate(resolver, "Inaccurate");
+  EXPECT_FALSE(inaccurate.ok);
+  EXPECT_NE(inaccurate.error.find("Core is 24 MHz +/- 20000 ppm, but "
+                                  "clockRequest Core asks for 24 MHz within "
+                                  "10000 ppm"),
+            std::string::npos)
+      << inaccurate.error;
+  EXPECT_NE(inaccurate.error.find("Inaccurate gives PllIn select, which stay "
+                                  "as they are"),
+            std::string::npos)
+      << inaccurate.error;
+
+  auto nowhere = evaluate(resolver, "Nowhere");
+  EXPECT_NE(nowhere.error.find("clockRequest Vreg names a regulator, which "
+                               "has no clock"),
+            std::string::npos)
+      << nowhere.error;
+  auto noFrequency = evaluate(resolver, "NoFrequency");
+  EXPECT_NE(noFrequency.error.find("clockRequest Core needs frequency: <Hz>, "
+                                   "or frequency: max"),
+            std::string::npos)
+      << noFrequency.error;
+
+  // The chosen settings, written into a rig in place of the requests, make
+  // the same clocks.
+  rigs.add("Pasted", "SolverChip", clockSettingsText(fastest));
+  auto pasted = evaluate(resolver, "Pasted");
+  ASSERT_TRUE(pasted.ok) << pasted.error;
+  EXPECT_FALSE(pasted.solved);
+  EXPECT_EQ(pasted.coreHz, 48000000);
+  EXPECT_EQ(pasted.node("Pll")->referenceHz, 8000000);
+  EXPECT_EQ(pasted.node("Vreg")->selected, "High");
+}
+
+// STM32F4: the core as fast as it goes, with USB's 48 MHz. HSI's 8% is too
+// loose for USB's 0.25%, so the PLL runs from the board's 8 MHz crystal: / 4
+// for a 2 MHz input, * 168 for 336 MHz, / 2 for 168 MHz and / 7 for 48 MHz.
+TEST(ClockTree, SolverF4UsbAndFullSpeed) {
+  Rigs rigs;
+  const std::string requests =
+      "clockRequests: [\n"
+      "    clockRequest { node: Hclk frequency: max },\n"
+      "    clockRequest { node: PllQ frequency: 48000000 tolerance: 2500 }\n"
+      "]\n";
+  rigs.add("F4Usb", "STM32F4Discovery", requests);
+  rigs.add("F4UsbHsi", "STM32F4Discovery",
+           requests + "clockSettings: [clockSetting PllSource { select: Hsi }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  auto f4 = evaluate(resolver, "F4Usb");
+  ASSERT_TRUE(f4.ok) << f4.error;
+  EXPECT_TRUE(f4.solved);
+  EXPECT_EQ(f4.coreHz, 168000000);
+  EXPECT_EQ(f4.hz("PllQ"), 48000000);
+  EXPECT_EQ(f4.node("PllSource")->selected, "Hse");
+  EXPECT_EQ(f4.node("MainPll")->referenceHz, 2000000);
+  EXPECT_EQ(factorOf(f4, "MainPll", "refDivider"), 4);
+  EXPECT_EQ(factorOf(f4, "MainPll", "multiplier"), 168);
+  EXPECT_EQ(factorOf(f4, "PllQ", "divide"), 7);
+  EXPECT_EQ(f4.node("Vos")->selected, "Scale1");
+  EXPECT_LE(f4.hz("Pclk1").value_or(0), 42000000);
+  // It starts: the sequence's checks pass with the chosen settings.
+  HardwareResolver plain(ASTFunctions::getDefaultStrideRoot());
+  plain.addSearchDirectory(rigs.path());
+  std::string error;
+  auto hw = plain.resolve("", "F4Usb", &error);
+  ASSERT_TRUE(hw.has_value()) << error;
+  auto plan = planClockStart(*hw, f4);
+  EXPECT_TRUE(plan.ok) << plan.error;
+  EXPECT_EQ(coreClock(*hw).hz, 168000000);
+
+  auto hsi = evaluate(resolver, "F4UsbHsi");
+  EXPECT_FALSE(hsi.ok);
+  EXPECT_NE(hsi.error.find("PllQ is 48 MHz +/- 80000 ppm, but clockRequest "
+                           "PllQ asks for 48 MHz within 2500 ppm"),
+            std::string::npos)
+      << hsi.error;
+}
+
+// STM32G0: 48 MHz needs range 1 whatever the path; 16 MHz runs from HSISYS
+// in range 2, the lowest, with the PLL that would hold range 2 back off.
+TEST(ClockTree, SolverG0PowerLevels) {
+  Rigs rigs;
+  rigs.add("G0Fast", "NucleoG0B1RE",
+           "clockRequests: [clockRequest { node: Hclk frequency: 48000000 }]");
+  rigs.add("G0Slow", "NucleoG0B1RE",
+           "clockRequests: [clockRequest { node: Hclk frequency: 16000000 }]");
+  HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
+  resolver.addSearchDirectory(rigs.path());
+
+  auto fast = evaluate(resolver, "G0Fast");
+  ASSERT_TRUE(fast.ok) << fast.error;
+  EXPECT_EQ(fast.coreHz, 48000000);
+  EXPECT_EQ(fast.node("Vos")->selected, "Range1");
+  EXPECT_EQ(fast.node("PllSource")->selected, "Hsi16");
+  EXPECT_EQ(fast.node("MainPll")->referenceHz, 16000000);
+
+  auto slow = evaluate(resolver, "G0Slow");
+  ASSERT_TRUE(slow.ok) << slow.error;
+  EXPECT_EQ(slow.coreHz, 16000000);
+  EXPECT_EQ(slow.node("Vos")->selected, "Range2");
+  EXPECT_EQ(slow.node("Sysclk")->selected, "Hsisys");
+  EXPECT_FALSE(slow.hz("MainPll").has_value());
+  const std::string text = clockSettingsText(slow);
+  EXPECT_NE(text.find("clockSetting MainPll { enable: off"), std::string::npos)
+      << text;
+  EXPECT_NE(text.find("clockSetting Sysclk { select: Hsisys }"),
+            std::string::npos)
+      << text;
+}

@@ -20,6 +20,7 @@
 */
 
 #include "stride/stridegen/clocktree.hpp"
+#include "stride/parser/keywordnode.h"
 #include "stride/parser/propertynode.h"
 #include "stride/parser/valuenode.h"
 #include "stride/utils/astquery.h"
@@ -30,6 +31,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <limits>
+#include <mutex>
 #include <numeric>
 #include <set>
 
@@ -338,10 +343,49 @@ std::string kernelClockOf(const Peripheral &p) {
                        : std::string();
 }
 
+// One node's clockSetting: read from the hardware, or made by the solver.
+struct Setting {
+  std::optional<bool> enable;
+  std::string select;                     // a mux's input
+  std::map<std::string, int64_t> factors; // refDivider, multiplier, divide
+  std::string level;                      // a regulator's level
+};
+using Settings = std::map<std::string, Setting>;
+
+Setting settingFrom(const std::shared_ptr<DeclarationNode> &decl) {
+  Setting s;
+  s.enable = switchOf(decl->getPropertyValue("enable"));
+  s.select = ASTQuery::valueText(decl->getPropertyValue("select"));
+  for (const char *key : {"refDivider", "multiplier", "divide"}) {
+    if (auto value = intOf(decl->getPropertyValue(key))) {
+      s.factors[key] = *value;
+    }
+  }
+  s.level = ASTQuery::valueText(decl->getPropertyValue("level"));
+  return s;
+}
+
+// The node's ratings for one power level (clockRating { level: }), or for
+// none ("") when level is empty.
+std::vector<ASTNode> ratingsAt(const std::shared_ptr<DeclarationNode> &node,
+                               const std::string &level) {
+  std::vector<ASTNode> out;
+  for (const auto &item : listItems(node->getPropertyValue("ratings"))) {
+    if (levelOf(asDeclaration(item)) == level) {
+      out.push_back(item);
+    }
+  }
+  return out;
+}
+
 class Evaluator {
 public:
-  Evaluator(const ResolvedHardware &hw, ClockTreeResult &result)
-      : m_hw(hw), m_result(result), m_supplies(suppliesOf(hw)) {}
+  // `given` replaces the hardware's clockSettings (the solver's choice); the
+  // hardware's are still checked.
+  Evaluator(const ResolvedHardware &hw, ClockTreeResult &result,
+            const Settings *given = nullptr)
+      : m_hw(hw), m_result(result), m_supplies(suppliesOf(hw)),
+        m_given(given) {}
 
   bool run() {
     if (!checkSupplies() || !collect() || !checkFields() ||
@@ -438,7 +482,10 @@ private:
                       " doesn't take (it takes " + joined(keys) + ")");
         }
       }
-      m_settings[node.name] = decl;
+      m_settings[node.name] = settingFrom(decl);
+    }
+    if (m_given) {
+      m_settings = *m_given;
     }
     return true;
   }
@@ -616,17 +663,22 @@ private:
     return true;
   }
 
-  ASTNode setting(const ClockNode &node, const std::string &key) const {
+  const Setting *settingOf(const ClockNode &node) const {
     auto it = m_settings.find(node.name);
-    return it == m_settings.end() ? nullptr
-                                  : it->second->getPropertyValue(key);
+    return it == m_settings.end() ? nullptr : &it->second;
   }
 
   // A factor's setting, checked against its limits { min: max: values: }.
   // Fails when it is missing or outside them.
   bool factor(ClockNode &node, const std::string &key, int64_t &out) {
     auto limits = node.declaration->getPropertyValue(key);
-    auto value = intOf(setting(node, key));
+    std::optional<int64_t> value;
+    if (const Setting *s = settingOf(node)) {
+      auto it = s->factors.find(key);
+      if (it != s->factors.end()) {
+        value = it->second;
+      }
+    }
     if (!value) {
       return fail(node.name + " needs its " + key + ": clockSetting " +
                   node.name + " { " + key + ": }");
@@ -706,18 +758,9 @@ private:
     return "";
   }
 
-  // The node's ratings for one power level (clockRating { level: }), or for
-  // none ("") when level is empty.
   static std::vector<ASTNode> ratingsAt(const ClockNode &node,
                                         const std::string &level) {
-    std::vector<ASTNode> out;
-    for (const auto &item :
-         listItems(node.declaration->getPropertyValue("ratings"))) {
-      if (levelOf(asDeclaration(item)) == level) {
-        out.push_back(item);
-      }
-    }
-    return out;
+    return strd::ratingsAt(node.declaration, level);
   }
 
   // The node's ratings that depend on the supply (clockRating { supply: from:
@@ -798,7 +841,8 @@ private:
   bool compute(size_t index) {
     ClockNode &node = m_result.nodes[index];
     std::optional<Rate> &out = m_rates[index];
-    if (switchOf(setting(node, "enable")) == false) {
+    const Setting *given = settingOf(node);
+    if (given && given->enable == false) {
       node.why = node.name + " is off (clockSetting " + node.name +
                  " { enable: off })";
       return true;
@@ -838,7 +882,7 @@ private:
         node.needsBoard = true;
       }
     } else if (node.kind == "mux") {
-      const std::string picked = ASTQuery::valueText(setting(node, "select"));
+      const std::string picked = given ? given->select : std::string();
       if (picked.empty()) {
         node.why = node.name + " selects no input (clockSetting " + node.name +
                    " { select: })";
@@ -914,7 +958,8 @@ private:
         continue;
       }
       const auto levels = levelsOf(reg);
-      const std::string forced = ASTQuery::valueText(setting(reg, "level"));
+      const Setting *given = settingOf(reg);
+      const std::string forced = given ? given->level : std::string();
       if (!forced.empty() && !levelNamed(reg, forced)) {
         std::vector<std::string> names;
         for (const auto &level : levels) {
@@ -1012,12 +1057,51 @@ private:
   std::map<std::string, size_t> m_index;
   std::vector<State> m_state;
   std::vector<std::optional<Rate>> m_rates;
-  std::map<std::string, std::shared_ptr<DeclarationNode>> m_settings;
+  Settings m_settings;
   std::map<std::string, int64_t> m_supplies;
+  const Settings *m_given = nullptr;
   std::map<std::string, std::string> m_levelOwner; // level -> regulator
 };
 
 // Turns a clockSequence into register operations.
+// The muxes a selectInput names: node:, or nodes: for several written
+// together.
+std::vector<std::string>
+selectedMuxes(const std::shared_ptr<DeclarationNode> &step) {
+  auto names = nameList(step->getPropertyValue("nodes"));
+  const std::string one = ASTQuery::valueText(step->getPropertyValue("node"));
+  if (!one.empty()) {
+    names.insert(names.begin(), one);
+  }
+  return names;
+}
+
+// The nodes a clockSequence uses besides the core clock: those setDividers,
+// timedWrite and callDriver write and the muxes selectInput sets, inside a
+// whenFaster too.
+void sequenceRoots(const std::vector<ASTNode> &steps,
+                   std::vector<std::string> &out) {
+  for (const auto &step : steps) {
+    auto decl = asDeclaration(step);
+    if (!decl) {
+      continue;
+    }
+    const std::string &type = decl->getEntityType();
+    if (type == "setDividers" || type == "timedWrite" ||
+        type == "callDriver") {
+      for (const auto &name : nameList(decl->getPropertyValue("nodes"))) {
+        out.push_back(name);
+      }
+    } else if (type == "selectInput") {
+      for (const auto &name : selectedMuxes(decl)) {
+        out.push_back(name);
+      }
+    } else if (type == "whenFaster") {
+      sequenceRoots(listItems(decl->getPropertyValue("steps")), out);
+    }
+  }
+}
+
 class Planner {
 public:
   Planner(const ResolvedHardware &hw, const ClockTreeResult &tree,
@@ -1107,37 +1191,16 @@ private:
     }
   }
 
-  // The muxes a selectInput names: node:, or nodes: for several written
-  // together.
   static std::vector<std::string>
   selected(const std::shared_ptr<DeclarationNode> &step) {
-    auto names = nameList(step->getPropertyValue("nodes"));
-    const std::string one = ASTQuery::valueText(step->getPropertyValue("node"));
-    if (!one.empty()) {
-      names.insert(names.begin(), one);
-    }
-    return names;
+    return selectedMuxes(step);
   }
 
   void findRoots(const std::vector<ASTNode> &steps) {
-    for (const auto &step : steps) {
-      auto decl = asDeclaration(step);
-      if (!decl) {
-        continue;
-      }
-      const std::string &type = decl->getEntityType();
-      if (type == "setDividers" || type == "timedWrite" ||
-          type == "callDriver") {
-        for (const auto &name : nameList(decl->getPropertyValue("nodes"))) {
-          markUsed(name);
-        }
-      } else if (type == "selectInput") {
-        for (const auto &name : selected(decl)) {
-          markUsed(name);
-        }
-      } else if (type == "whenFaster") {
-        findRoots(listItems(decl->getPropertyValue("steps")));
-      }
+    std::vector<std::string> roots;
+    sequenceRoots(steps, roots);
+    for (const auto &name : roots) {
+      markUsed(name);
     }
   }
 
@@ -1957,6 +2020,1247 @@ private:
   std::set<std::string> m_used;
 };
 
+// ---------------------------------------------------------------------------
+// The solver: from clockRequests to clockSettings (doc/clocking.md, "Clock
+// requests").
+
+constexpr double kNoClockPpm = 1e6;          // how far a node without a clock misses
+constexpr int64_t kSolverSteps = 20000000;   // steps before the solver gives up
+constexpr size_t kSolverCombinations = 100000; // mux choices it will try
+
+struct Limits {
+  std::optional<int64_t> min, max;
+  bool holds(const Rate &rate) const {
+    return !(max && rate.above(*max)) && !(min && rate.below(*min));
+  }
+};
+
+Limits limitsOf(const ASTNode &record) {
+  return {intOf(valueOf(record, "min")), intOf(valueOf(record, "max"))};
+}
+
+// What the project asks of a node (clockRequest), or a need of the
+// peripheral a board role claims (the console's clockNeeds).
+struct Request {
+  enum class Kind { Exact, Max, Range };
+  Kind kind = Kind::Exact;
+  std::string what; // "clockRequest PllQ"
+  size_t node = 0;
+  int64_t frequency = 0;
+  int64_t tolerance = 0;      // ppm
+  bool countAccuracy = false; // the source's accuracy counts against it
+  Limits range;               // Range
+};
+
+// How good a candidate is. Fields compare in order; the first that differs
+// decides, and lower is better.
+struct Score {
+  int unmet = 0;             // requests it misses
+  double beyond = 0;         // ppm past their tolerances, summed
+  std::vector<double> highs; // each max request's frequency, negated
+  double off = 0;            // ppm from the frequencies asked, summed
+  // The lowest phase-detector input of the PLLs the requested clocks come
+  // through, negated: a higher input has less jitter, and no PLL none.
+  double jitter = 0;
+  int level = 0;   // the regulators' levels, by index, summed
+  int changes = 0; // choices that differ from the settings given
+};
+
+bool better(const Score &a, const Score &b) {
+  if (a.unmet != b.unmet) {
+    return a.unmet < b.unmet;
+  }
+  if (a.beyond != b.beyond) {
+    return a.beyond < b.beyond;
+  }
+  for (size_t i = 0; i < a.highs.size() && i < b.highs.size(); ++i) {
+    if (a.highs[i] != b.highs[i]) {
+      return a.highs[i] < b.highs[i];
+    }
+  }
+  if (a.off != b.off) {
+    return a.off < b.off;
+  }
+  if (a.jitter != b.jitter) {
+    return a.jitter < b.jitter;
+  }
+  if (a.level != b.level) {
+    return a.level < b.level;
+  }
+  return a.changes < b.changes;
+}
+
+// "clockSetting MainPll { refDivider: 4 multiplier: 168 }"
+std::string settingText(const std::string &name, const Setting &s) {
+  std::string body;
+  auto add = [&](const std::string &key, const std::string &value) {
+    body += " " + key + ": " + value;
+  };
+  if (s.enable) {
+    add("enable", *s.enable ? "on" : "off");
+  }
+  if (!s.select.empty()) {
+    add("select", s.select);
+  }
+  for (const char *key : {"refDivider", "multiplier", "divide"}) {
+    auto it = s.factors.find(key);
+    if (it != s.factors.end()) {
+      add(key, std::to_string(it->second));
+    }
+  }
+  if (!s.level.empty()) {
+    add("level", s.level);
+  }
+  return "clockSetting " + name + " {" + body + " }";
+}
+
+// Searches the settings a project leaves free for those that meet its
+// clockRequests best, keeping only what the evaluator accepts.
+//
+// Free: every key of a clockSetting that comes from a layer below the
+// lowest one that gives clockRequests (the device's and board's defaults).
+// Keys the requesting layer or a layer above it gives stay as they are.
+//
+// The muxes the requested clocks can come through are tried in every
+// combination. For each, the nodes nothing needs (no path from the core
+// clock, the sequence's dividers and muxes, a peripheral or a request) are
+// turned off when they can be (enableBit) and the settings allow it, so
+// their ratings don't hold the power level up, and the needed ones that the
+// defaults turn off are turned on. Then a depth-first search over the
+// factors, in the tree's order, with bounds: each unset node's frequency
+// lies in an interval its inputs, factors and limits give, and a branch
+// stops as soon as nothing below it can beat the best candidate so far.
+class Solver {
+public:
+  explicit Solver(const ResolvedHardware &hw)
+      : m_hw(hw), m_supplies(suppliesOf(hw)) {}
+
+  ClockTreeResult run() {
+    ClockTreeResult out;
+    if (!build()) {
+      out.error = m_hw.name() + ": " + m_error;
+      return out;
+    }
+    search();
+    if (!m_error.empty()) {
+      out.error = m_hw.name() + ": " + m_error;
+      return out;
+    }
+    if (!m_found) {
+      out.error = m_hw.name() + ": " + nothingFound();
+      return out;
+    }
+    if (m_best.unmet > 0) {
+      out.error = m_hw.name() + ": " + closest();
+      return out;
+    }
+    out = m_bestResult;
+    out.solved = true;
+    for (const auto &node : m_nodes) {
+      auto it = m_bestSettings.find(node.name);
+      if (it != m_bestSettings.end()) {
+        out.settings.push_back(settingText(node.name, it->second));
+      }
+    }
+    if (m_gaveUp) {
+      out.warnings.push_back(
+          m_hw.name() + ": the clock solver stopped after " +
+          std::to_string(kSolverSteps) +
+          " steps, so the settings it chose may not be the best; give more "
+          "of them in " + m_requestLayer + " (clockSettings)");
+    }
+    return out;
+  }
+
+private:
+  struct Node {
+    std::string name, kind;
+    std::shared_ptr<DeclarationNode> decl;
+    std::vector<size_t> inputs;
+    std::optional<int64_t> frequency; // a source's, when it has one
+    std::optional<int64_t> accuracy;  // a source's, in ppm
+    Limits range, rating, vcoIn, vcoOut;
+    std::string ratingError; // why it can't have a clock at this supply
+    bool refDivider = false; // a pll with a refDivider field
+    bool canTurnOff = false; // it has an enableBit
+    int64_t factor = 1;      // a multiplier's
+    std::optional<size_t> when;
+    int64_t notEqual = 1;
+    Setting initial;               // the settings given
+    std::set<std::string> fixed;   // keys the project gives
+    std::map<std::string, std::vector<int64_t>> domains; // free factors
+  };
+  struct Rule {
+    size_t node = 0;
+    Limits limits;
+    std::string error; // the level can't run the node at all
+  };
+  struct Regulator {
+    size_t node = 0;
+    std::vector<std::string> levels; // lowest first
+    std::vector<std::vector<Rule>> rules;
+    int forced = -1;
+  };
+  struct Span {
+    bool none = true; // certainly no clock
+    double lo = 0, hi = 0;
+  };
+
+  bool fail(const std::string &message) {
+    m_error = message;
+    return false;
+  }
+
+  std::optional<size_t> indexOf(const std::string &name) const {
+    auto it = m_index.find(name);
+    return it == m_index.end() ? std::nullopt
+                               : std::optional<size_t>(it->second);
+  }
+
+  // The values a clockField allows: values:, else min: to max:.
+  static std::vector<int64_t> domainOf(const ASTNode &record) {
+    std::vector<int64_t> out;
+    for (int64_t v : intList(valueOf(record, "values"))) {
+      if (v > 0) {
+        out.push_back(v);
+      }
+    }
+    if (!out.empty()) {
+      return out;
+    }
+    auto min = intOf(valueOf(record, "min"));
+    auto max = intOf(valueOf(record, "max"));
+    if (!min || !max || *max - *min > (int64_t(1) << 20)) {
+      return out;
+    }
+    for (int64_t v = std::max<int64_t>(*min, 1); v <= *max; ++v) {
+      out.push_back(v);
+    }
+    return out;
+  }
+
+  bool build() {
+    for (const auto &item : listItems(m_hw.property("clockTree"))) {
+      auto decl = asDeclaration(item);
+      if (!decl) {
+        return fail("clockTree holds something that is not a named node (" +
+                    ASTQuery::valueText(item) + ")");
+      }
+      Node n;
+      n.name = decl->getName();
+      n.kind = decl->getEntityType();
+      n.decl = decl;
+      m_index[n.name] = m_nodes.size();
+      m_nodes.push_back(std::move(n));
+    }
+    if (m_nodes.empty()) {
+      return fail("clockRequests needs a clockTree to choose settings in");
+    }
+    readFixed();
+    Settings initial;
+    for (const auto &item : listItems(m_hw.property("clockSettings"))) {
+      if (auto decl = asDeclaration(item)) {
+        initial[decl->getName()] = settingFrom(decl);
+      }
+    }
+    for (auto &n : m_nodes) {
+      if (!readNode(n, initial)) {
+        return false;
+      }
+    }
+    for (size_t i = 0; i < m_nodes.size(); ++i) {
+      if (m_nodes[i].kind == "regulator") {
+        readRegulator(i);
+      }
+    }
+    m_core = indexOf(ASTQuery::valueText(m_hw.property("coreClock")));
+    if (!readRequests() || !order() || !findScope()) {
+      return false;
+    }
+    // What needs a clock whatever the muxes choose: the core, the nodes the
+    // sequence writes, every peripheral's clock and the requested nodes.
+    std::vector<std::string> roots;
+    sequenceRoots(listItems(m_hw.property("clockSequence")), roots);
+    for (const auto &p : m_hw.peripherals()) {
+      roots.push_back(p.clock);
+      roots.push_back(kernelClockOf(p));
+    }
+    if (m_core) {
+      m_roots.push_back(*m_core);
+    }
+    for (const auto &name : roots) {
+      if (auto i = indexOf(name)) {
+        m_roots.push_back(*i);
+      }
+    }
+    for (const auto &r : m_requests) {
+      m_roots.push_back(r.node);
+    }
+    return true;
+  }
+
+  // The keys the layer that gives clockRequests, and every layer above it,
+  // give: the project's own settings, which the solver keeps.
+  void readFixed() {
+    const auto &chain = m_hw.chain();
+    size_t from = chain.size();
+    for (size_t j = 0; j < chain.size(); ++j) {
+      if (!listItems(chain[j].declaration->getPropertyValue("clockRequests"))
+               .empty()) {
+        from = j;
+        break;
+      }
+    }
+    m_requestLayer = from < chain.size() ? chain[from].name : m_hw.name();
+    for (size_t j = from; j < chain.size(); ++j) {
+      for (const auto &item : listItems(
+               chain[j].declaration->getPropertyValue("clockSettings"))) {
+        if (auto decl = asDeclaration(item)) {
+          for (const auto &prop : decl->getProperties()) {
+            if (prop->getName() != "meta") {
+              m_fixed[decl->getName()].insert(prop->getName());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  bool readNode(Node &n, const Settings &initial) {
+    const auto &decl = n.decl;
+    if (n.kind == "mux") {
+      for (const auto &input : nameList(decl->getPropertyValue("inputs"))) {
+        auto i = indexOf(input);
+        if (!i) {
+          return fail(n.name + "'s input " + input +
+                      " is not a node of clockTree");
+        }
+        n.inputs.push_back(*i);
+      }
+    } else if (n.kind == "pll" || n.kind == "divider" ||
+               n.kind == "multiplier") {
+      const std::string input =
+          ASTQuery::valueText(decl->getPropertyValue("input"));
+      auto i = indexOf(input);
+      if (!i) {
+        return fail(n.name + "'s input " +
+                    (input.empty() ? std::string("is missing")
+                                   : input + " is not a node of clockTree"));
+      }
+      n.inputs.push_back(*i);
+    }
+    if (n.kind == "oscillator") {
+      n.frequency = intOf(decl->getPropertyValue("frequency"));
+    } else if (n.kind == "crystalInput" || n.kind == "externalClock") {
+      if (switchOf(decl->getPropertyValue("fitted")) != false) {
+        n.frequency = intOf(decl->getPropertyValue("frequency"));
+      }
+    }
+    if (n.frequency && *n.frequency <= 0) {
+      n.frequency.reset();
+    }
+    n.accuracy = intOf(decl->getPropertyValue("accuracy"));
+    n.range = limitsOf(decl);
+    const auto general = ratingsAt(decl, "");
+    if (!general.empty()) {
+      std::string note, error;
+      if (auto rating = forSupply(general, m_supplies, n.name, note, error)) {
+        n.rating = limitsOf(rating);
+      } else {
+        n.ratingError = error;
+      }
+    }
+    if (n.kind == "pll") {
+      n.vcoIn = limitsOf(decl->getPropertyValue("vcoIn"));
+      n.vcoOut = limitsOf(decl->getPropertyValue("vcoOut"));
+      n.refDivider = decl->getPropertyValue("refDivider") != nullptr;
+    }
+    if (n.kind == "multiplier") {
+      n.factor = std::max<int64_t>(
+          intOf(decl->getPropertyValue("factor")).value_or(1), 1);
+      const ASTNode when = decl->getPropertyValue("when");
+      if (asDeclaration(when)) {
+        n.when = indexOf(ASTQuery::valueText(valueOf(when, "node")));
+        n.notEqual = intOf(valueOf(when, "notEqual")).value_or(1);
+      }
+    }
+    n.canTurnOff = bitOf(decl->getPropertyValue("enableBit")).has_value();
+    if (auto it = initial.find(n.name); it != initial.end()) {
+      n.initial = it->second;
+    }
+    if (auto it = m_fixed.find(n.name); it != m_fixed.end()) {
+      n.fixed = it->second;
+    }
+    for (const auto &key : factorKeys(n.kind)) {
+      const ASTNode field = decl->getPropertyValue(key);
+      if (!field || n.fixed.count(key)) {
+        continue;
+      }
+      auto values = domainOf(field);
+      if (values.empty()) {
+        continue;
+      }
+      auto given = n.initial.factors.find(key);
+      if (given != n.initial.factors.end()) {
+        auto at = std::find(values.begin(), values.end(), given->second);
+        if (at != values.end()) {
+          std::rotate(values.begin(), at, at + 1);
+        }
+      }
+      n.domains[key] = std::move(values);
+    }
+    return true;
+  }
+
+  void readRegulator(size_t index) {
+    Regulator reg;
+    reg.node = index;
+    const Node &n = m_nodes[index];
+    for (const auto &item : listItems(n.decl->getPropertyValue("levels"))) {
+      auto level = asDeclaration(item);
+      if (!level) {
+        continue;
+      }
+      std::vector<Rule> rules;
+      for (size_t j = 0; j < m_nodes.size(); ++j) {
+        const auto entries = ratingsAt(m_nodes[j].decl, level->getName());
+        if (entries.empty()) {
+          continue;
+        }
+        Rule rule;
+        rule.node = j;
+        std::string note;
+        if (auto rating = forSupply(entries, m_supplies,
+                                    m_nodes[j].name + " at " +
+                                        level->getName(),
+                                    note, rule.error)) {
+          rule.limits = limitsOf(rating);
+        }
+        rules.push_back(rule);
+      }
+      if (n.fixed.count("level") && level->getName() == n.initial.level) {
+        reg.forced = int(reg.levels.size());
+      }
+      reg.levels.push_back(level->getName());
+      reg.rules.push_back(std::move(rules));
+    }
+    m_regulators.push_back(std::move(reg));
+  }
+
+  bool readRequests() {
+    for (const auto &item : listItems(m_hw.property("clockRequests"))) {
+      auto decl = asDeclaration(item);
+      if (!decl || decl->getEntityType() != "clockRequest") {
+        return fail("clockRequests holds something that is not a "
+                    "clockRequest: clockRequest { node: Hclk frequency: max }");
+      }
+      const std::string name =
+          ASTQuery::valueText(decl->getPropertyValue("node"));
+      auto index = indexOf(name);
+      if (!index) {
+        return fail("clockRequest names " +
+                    (name.empty() ? std::string("no node: give node:")
+                                  : name + ", which is not a node of "
+                                           "clockTree"));
+      }
+      if (m_nodes[*index].kind == "regulator") {
+        return fail("clockRequest " + name +
+                    " names a regulator, which has no clock");
+      }
+      Request r;
+      r.node = *index;
+      r.what = "clockRequest " + name;
+      const ASTNode frequency = decl->getPropertyValue("frequency");
+      const auto tolerance = intOf(decl->getPropertyValue("tolerance"));
+      if (tolerance && *tolerance < 0) {
+        return fail(r.what + "'s tolerance can't be negative");
+      }
+      if (auto hz = intOf(frequency); hz && *hz > 0) {
+        r.frequency = *hz;
+        r.tolerance = tolerance.value_or(0);
+        r.countAccuracy = r.tolerance > 0;
+      } else if (frequency && frequency->getNodeType() == AST::Keyword &&
+                 std::static_pointer_cast<KeywordNode>(frequency)->keyword() ==
+                     "max") {
+        r.kind = Request::Kind::Max;
+      } else {
+        return fail(r.what + " needs frequency: <Hz>, or frequency: max for "
+                             "as fast as its limits allow");
+      }
+      m_requests.push_back(r);
+    }
+    m_console = m_hw.recordString("console", "peripheral", "");
+    m_baud = m_hw.recordInt("console", "baud").value_or(115200);
+    if (m_console.empty()) {
+      return true;
+    }
+    const auto p = m_hw.peripheral(m_console);
+    if (!p) {
+      return true; // the build reports it
+    }
+    const std::string kernel = kernelClockOf(*p);
+    auto index = indexOf(kernel.empty() ? p->clock : kernel);
+    if (!index || !p->declaration) {
+      return true;
+    }
+    for (const auto &item :
+         listItems(p->declaration->getPropertyValue("clockNeeds"))) {
+      auto need = asDeclaration(item);
+      if (!need) {
+        continue;
+      }
+      Request r;
+      r.node = *index;
+      r.what = m_console + "'s clockNeed (the console)";
+      const auto frequency = intOf(need->getPropertyValue("frequency"));
+      const auto atLeast = intOf(need->getPropertyValue("atLeast"));
+      const std::string per =
+          ASTQuery::valueText(need->getPropertyValue("per"));
+      if (frequency && *frequency > 0) {
+        r.frequency = *frequency;
+        r.tolerance =
+            intOf(need->getPropertyValue("tolerance")).value_or(0);
+        r.countAccuracy = true;
+      } else if (per == "baud" && atLeast) {
+        r.kind = Request::Kind::Range;
+        r.range.min = *atLeast * m_baud;
+      } else if (per.empty()) {
+        r.kind = Request::Kind::Range;
+        r.range = limitsOf(need);
+      } else {
+        continue;
+      }
+      m_requests.push_back(r);
+    }
+    return true;
+  }
+
+  // The nodes in an order where each comes after its inputs (and after the
+  // divider a multiplier's when: names).
+  bool order() {
+    std::vector<int> state(m_nodes.size(), 0);
+    std::function<bool(size_t)> visit = [&](size_t i) {
+      if (state[i] == 2) {
+        return true;
+      }
+      if (state[i] == 1) {
+        return fail("clockTree has a loop through " + m_nodes[i].name);
+      }
+      state[i] = 1;
+      for (size_t input : m_nodes[i].inputs) {
+        if (!visit(input)) {
+          return false;
+        }
+      }
+      if (m_nodes[i].when && !visit(*m_nodes[i].when)) {
+        return false;
+      }
+      state[i] = 2;
+      m_order.push_back(i);
+      return true;
+    };
+    for (size_t i = 0; i < m_nodes.size(); ++i) {
+      if (!visit(i)) {
+        return false;
+      }
+    }
+    m_pos.assign(m_nodes.size(), 0);
+    for (size_t k = 0; k < m_order.size(); ++k) {
+      m_pos[m_order[k]] = k;
+    }
+    return true;
+  }
+
+  // The muxes a requested clock can come through, whose select is free:
+  // the solver tries each of their inputs.
+  bool findScope() {
+    std::vector<char> seen(m_nodes.size(), 0);
+    std::function<void(size_t)> up = [&](size_t i) {
+      if (seen[i]) {
+        return;
+      }
+      seen[i] = 1;
+      for (size_t input : m_nodes[i].inputs) {
+        up(input);
+      }
+    };
+    for (const auto &r : m_requests) {
+      up(r.node);
+    }
+    size_t combinations = 1;
+    for (size_t i = 0; i < m_nodes.size(); ++i) {
+      const Node &n = m_nodes[i];
+      if (!seen[i] || n.kind != "mux" || n.fixed.count("select") ||
+          n.inputs.size() < 2) {
+        continue;
+      }
+      std::vector<std::string> options;
+      options.push_back(n.initial.select); // first, as given ("" for none)
+      for (size_t input : n.inputs) {
+        if (m_nodes[input].name != n.initial.select) {
+          options.push_back(m_nodes[input].name);
+        }
+      }
+      combinations *= options.size();
+      if (combinations > kSolverCombinations) {
+        return fail("the clock requests come through too many muxes to try "
+                    "every choice; give the select: of some of them in " +
+                    m_requestLayer + " (clockSettings)");
+      }
+      m_scope.push_back(i);
+      m_options.push_back(std::move(options));
+    }
+    return true;
+  }
+
+  // ------------------------------------------------------------------
+  // The search
+
+  void search() {
+    m_select.assign(m_nodes.size(), "");
+    m_enable.assign(m_nodes.size(), std::nullopt);
+    m_needed.assign(m_nodes.size(), 0);
+    m_accuracy.assign(m_nodes.size(), std::nullopt);
+    m_rate.assign(m_nodes.size(), std::nullopt);
+    m_reference.assign(m_nodes.size(), std::nullopt);
+    m_chosen.assign(m_nodes.size(), {});
+    m_span.assign(m_nodes.size(), Span{});
+    std::vector<size_t> choice(m_scope.size(), 0);
+    while (true) {
+      if (setUp(choice)) {
+        dfs(0);
+      }
+      if (m_gaveUp) {
+        return;
+      }
+      size_t k = 0;
+      while (k < choice.size() && ++choice[k] == m_options[k].size()) {
+        choice[k] = 0;
+        ++k;
+      }
+      if (k == choice.size()) {
+        return;
+      }
+    }
+  }
+
+  void need(size_t i) {
+    if (m_needed[i]) {
+      return;
+    }
+    m_needed[i] = 1;
+    const Node &n = m_nodes[i];
+    if (n.kind == "mux") {
+      if (auto selected = indexOf(m_select[i])) {
+        need(*selected);
+      }
+    } else {
+      for (size_t input : n.inputs) {
+        need(input);
+      }
+    }
+    if (n.when) {
+      need(*n.when);
+    }
+  }
+
+  // The PLLs a node's clock comes through, following each mux's choice.
+  void pllsOf(size_t i, std::set<size_t> &out) const {
+    const Node &n = m_nodes[i];
+    if (n.kind == "pll") {
+      out.insert(i);
+    }
+    if (n.kind == "mux") {
+      if (auto selected = indexOf(m_select[i])) {
+        pllsOf(*selected, out);
+      }
+    } else {
+      for (size_t input : n.inputs) {
+        pllsOf(input, out);
+      }
+    }
+  }
+
+  // One combination of the muxes' choices: what it needs, what it turns on
+  // and off, and the accuracy each node has. False when it only repeats
+  // another (a mux nothing needs, set other than as given).
+  bool setUp(const std::vector<size_t> &choice) {
+    for (size_t i = 0; i < m_nodes.size(); ++i) {
+      m_select[i] = m_nodes[i].initial.select;
+    }
+    m_baseChanges = 0;
+    for (size_t k = 0; k < m_scope.size(); ++k) {
+      m_select[m_scope[k]] = m_options[k][choice[k]];
+      m_baseChanges += choice[k] != 0 ? 1 : 0;
+    }
+    std::fill(m_needed.begin(), m_needed.end(), 0);
+    for (size_t i : m_roots) {
+      need(i);
+    }
+    for (size_t k = 0; k < m_scope.size(); ++k) {
+      if (!m_needed[m_scope[k]] && choice[k] != 0) {
+        return false;
+      }
+    }
+    for (size_t i = 0; i < m_nodes.size(); ++i) {
+      const Node &n = m_nodes[i];
+      m_enable[i] = n.initial.enable;
+      if (n.fixed.count("enable") || n.kind == "regulator") {
+        continue;
+      }
+      if (m_needed[i] && n.initial.enable == false) {
+        m_enable[i] = true;
+      } else if (!m_needed[i] && n.canTurnOff) {
+        m_enable[i] = false;
+      }
+    }
+    for (size_t i : m_order) {
+      const Node &n = m_nodes[i];
+      if (n.kind == "oscillator" || n.kind == "crystalInput" ||
+          n.kind == "externalClock") {
+        m_accuracy[i] = n.accuracy;
+      } else if (n.kind == "mux") {
+        auto selected = indexOf(m_select[i]);
+        m_accuracy[i] =
+            selected ? m_accuracy[*selected] : std::optional<int64_t>();
+      } else if (!n.inputs.empty()) {
+        m_accuracy[i] = m_accuracy[n.inputs[0]];
+      }
+    }
+    m_requestPlls.clear();
+    for (const auto &r : m_requests) {
+      pllsOf(r.node, m_requestPlls);
+    }
+    return true;
+  }
+
+  std::vector<int64_t> valuesOf(size_t i, const std::string &key) const {
+    const Node &n = m_nodes[i];
+    auto it = n.domains.find(key);
+    if (it != n.domains.end()) {
+      return it->second;
+    }
+    auto given = n.initial.factors.find(key);
+    if (given != n.initial.factors.end()) {
+      return {given->second};
+    }
+    return {}; // the evaluator would ask for it
+  }
+
+  // A multiplier's factor, once the divider its when: names is set.
+  int64_t factorOf(size_t i) const {
+    const Node &n = m_nodes[i];
+    if (!n.when) {
+      return n.factor;
+    }
+    const auto &chosen = m_chosen[*n.when];
+    auto by = chosen.find("divide");
+    return m_rate[*n.when] && by != chosen.end() && by->second != n.notEqual
+               ? n.factor
+               : 1;
+  }
+
+  void dfs(size_t k) {
+    if (m_gaveUp) {
+      return;
+    }
+    if (++m_steps > kSolverSteps) {
+      m_gaveUp = true;
+      return;
+    }
+    if (k == m_order.size()) {
+      leaf();
+      return;
+    }
+    const size_t i = m_order[k];
+    const Node &n = m_nodes[i];
+    auto visit = [&](const std::optional<Rate> &rate) {
+      m_rate[i] = rate;
+      if (fits(i) && promising(k)) {
+        dfs(k + 1);
+      }
+    };
+    m_reference[i].reset();
+    m_chosen[i].clear();
+    if (m_enable[i] == false || n.kind == "regulator") {
+      visit(std::nullopt);
+      return;
+    }
+    if (n.inputs.empty()) {
+      visit(n.frequency ? std::optional<Rate>(Rate::of(*n.frequency))
+                        : std::nullopt);
+      return;
+    }
+    if (n.kind == "mux") {
+      auto selected = indexOf(m_select[i]);
+      visit(selected ? m_rate[*selected] : std::nullopt);
+      return;
+    }
+    const std::optional<Rate> in = m_rate[n.inputs[0]];
+    if (!in) {
+      visit(std::nullopt);
+      return;
+    }
+    if (n.kind == "multiplier") {
+      visit(in->times(factorOf(i)));
+    } else if (n.kind == "divider") {
+      for (int64_t by : valuesOf(i, "divide")) {
+        m_chosen[i]["divide"] = by;
+        visit(in->dividedBy(by));
+        if (m_gaveUp) {
+          return;
+        }
+      }
+    } else if (n.kind == "pll") {
+      const auto refs = n.refDivider ? valuesOf(i, "refDivider")
+                                     : std::vector<int64_t>{1};
+      const auto mults = valuesOf(i, "multiplier");
+      for (int64_t m : refs) {
+        const Rate ref = in->dividedBy(m);
+        if (!n.vcoIn.holds(ref)) {
+          continue;
+        }
+        if (n.refDivider) {
+          m_chosen[i]["refDivider"] = m;
+        }
+        m_reference[i] = ref;
+        for (int64_t mult : mults) {
+          const Rate vco = ref.times(mult);
+          if (!n.vcoOut.holds(vco)) {
+            continue;
+          }
+          m_chosen[i]["multiplier"] = mult;
+          visit(vco);
+          if (m_gaveUp) {
+            return;
+          }
+        }
+      }
+    }
+    m_chosen[i].clear();
+  }
+
+  // The node's own limits hold for the frequency just set.
+  bool fits(size_t i) const {
+    const auto &rate = m_rate[i];
+    if (!rate) {
+      return i != m_core;
+    }
+    const Node &n = m_nodes[i];
+    return n.ratingError.empty() && n.range.holds(*rate) &&
+           n.rating.holds(*rate) && (i != m_core || rate->whole());
+  }
+
+  static double value(const Rate &r) { return double(r.num) / double(r.den); }
+
+  // The interval an unset node's frequency lies in, from its inputs', its
+  // factors' values and its limits. False when it holds nothing that fits.
+  bool spanOf(size_t i, size_t k) {
+    const Node &n = m_nodes[i];
+    Span &s = m_span[i];
+    s = Span{};
+    if (m_enable[i] == false || n.kind == "regulator") {
+      return i != m_core;
+    }
+    if (n.inputs.empty()) {
+      if (n.frequency) {
+        s = {false, double(*n.frequency), double(*n.frequency)};
+      }
+    } else if (n.kind == "mux") {
+      if (auto selected = indexOf(m_select[i])) {
+        s = m_span[*selected];
+      }
+    } else {
+      const Span &in = m_span[n.inputs[0]];
+      if (!in.none) {
+        s = in;
+        if (n.kind == "multiplier") {
+          if (n.when && m_pos[*n.when] <= k) {
+            const double f = double(factorOf(i));
+            s.lo *= f;
+            s.hi *= f;
+          } else {
+            s.hi *= double(n.factor);
+          }
+        } else if (n.kind == "divider") {
+          const auto values = valuesOf(i, "divide");
+          if (values.empty()) {
+            return false;
+          }
+          const auto [lo, hi] = std::minmax_element(values.begin(), values.end());
+          s.lo /= double(*hi);
+          s.hi /= double(*lo);
+        } else if (n.kind == "pll") {
+          const auto refs = n.refDivider ? valuesOf(i, "refDivider")
+                                         : std::vector<int64_t>{1};
+          const auto mults = valuesOf(i, "multiplier");
+          if (refs.empty() || mults.empty()) {
+            return false;
+          }
+          const auto [mLo, mHi] = std::minmax_element(refs.begin(), refs.end());
+          const auto [nLo, nHi] =
+              std::minmax_element(mults.begin(), mults.end());
+          double refLo = s.lo / double(*mHi), refHi = s.hi / double(*mLo);
+          if (!clamp(refLo, refHi, n.vcoIn)) {
+            return false;
+          }
+          s.lo = refLo * double(*nLo);
+          s.hi = refHi * double(*nHi);
+          if (!clamp(s.lo, s.hi, n.vcoOut)) {
+            return false;
+          }
+        }
+      }
+    }
+    if (s.none) {
+      return i != m_core;
+    }
+    return n.ratingError.empty() && clamp(s.lo, s.hi, n.range) &&
+           clamp(s.lo, s.hi, n.rating);
+  }
+
+  static bool clamp(double &lo, double &hi, const Limits &limits) {
+    if (limits.min) {
+      lo = std::max(lo, double(*limits.min));
+    }
+    if (limits.max) {
+      hi = std::min(hi, double(*limits.max));
+    }
+    return lo <= hi * (1 + 1e-12);
+  }
+
+  // Whether anything below this branch can beat the best candidate.
+  bool promising(size_t k) {
+    for (size_t pos = 0; pos < m_order.size(); ++pos) {
+      const size_t i = m_order[pos];
+      if (pos <= k) {
+        const auto &rate = m_rate[i];
+        m_span[i] = rate ? Span{false, value(*rate), value(*rate)} : Span{};
+      } else if (!spanOf(i, k)) {
+        return false;
+      }
+    }
+    Score bound;
+    return scoreOf(k, bound) && (!m_found || better(bound, m_best));
+  }
+
+  // The score of the nodes set so far, and the best the rest can add: exact
+  // once every node is set. False when no power level can run them.
+  bool scoreOf(size_t k, Score &s) const {
+    for (const auto &r : m_requests) {
+      const Span &span = m_span[r.node];
+      const bool set = m_pos[r.node] <= k;
+      if (r.kind == Request::Kind::Max) {
+        s.unmet += span.none ? 1 : 0;
+        s.highs.push_back(span.none ? 0.0 : -span.hi);
+        continue;
+      }
+      if (span.none) {
+        s.unmet += 1;
+        s.beyond += kNoClockPpm;
+        s.off += kNoClockPpm;
+        continue;
+      }
+      if (r.kind == Request::Kind::Range) {
+        double miss = 0;
+        if (r.range.min && span.hi < double(*r.range.min)) {
+          miss = (double(*r.range.min) - span.hi) / double(*r.range.min) * 1e6;
+        } else if (r.range.max && span.lo > double(*r.range.max)) {
+          miss = (span.lo - double(*r.range.max)) / double(*r.range.max) * 1e6;
+        }
+        s.unmet += miss > 0 ? 1 : 0;
+        s.beyond += miss;
+        s.off += miss;
+        continue;
+      }
+      const double f = double(r.frequency);
+      double off = 0;
+      bool hit = true;
+      if (set) {
+        const Rate &rate = *m_rate[r.node];
+        const int64_t diff = std::llabs(rate.num - r.frequency * rate.den);
+        off = double(diff) / (f * double(rate.den)) * 1e6;
+        hit = diff == 0;
+      } else {
+        const double distance = std::max({0.0, span.lo - f, f - span.hi});
+        off = distance / f < 1e-12 ? 0 : distance / f * 1e6;
+      }
+      if (r.countAccuracy) {
+        off += double(m_accuracy[r.node].value_or(0));
+      }
+      const bool met = off <= double(r.tolerance) && (r.tolerance > 0 || hit);
+      s.unmet += met ? 0 : 1;
+      s.beyond += std::max(0.0, off - double(r.tolerance));
+      s.off += off;
+    }
+    double lowest = std::numeric_limits<double>::infinity();
+    for (size_t p : m_requestPlls) {
+      if (m_pos[p] <= k && m_reference[p]) {
+        lowest = std::min(lowest, value(*m_reference[p]));
+      }
+    }
+    s.jitter = -lowest;
+    for (const auto &reg : m_regulators) {
+      int chosen = -1;
+      for (size_t j = 0; j < reg.levels.size() && chosen < 0; ++j) {
+        if (reg.forced >= 0 && int(j) != reg.forced) {
+          continue;
+        }
+        bool holds = true;
+        for (const auto &rule : reg.rules[j]) {
+          const auto &rate = m_rate[rule.node];
+          if (m_pos[rule.node] <= k && rate &&
+              (!rule.error.empty() || !rule.limits.holds(*rate))) {
+            holds = false;
+            break;
+          }
+        }
+        if (holds) {
+          chosen = int(j);
+        }
+      }
+      if (chosen < 0) {
+        return false;
+      }
+      s.level += chosen;
+    }
+    s.changes = m_baseChanges;
+    for (size_t pos = 0; pos <= k && pos < m_order.size(); ++pos) {
+      const size_t i = m_order[pos];
+      const Node &n = m_nodes[i];
+      for (const auto &[key, chosen] : m_chosen[i]) {
+        auto given = n.initial.factors.find(key);
+        if (n.domains.count(key) &&
+            (given == n.initial.factors.end() || given->second != chosen)) {
+          ++s.changes;
+        }
+      }
+    }
+    return true;
+  }
+
+  // The settings of the candidate the search has reached.
+  Settings current() const {
+    Settings out;
+    for (size_t i = 0; i < m_nodes.size(); ++i) {
+      const Node &n = m_nodes[i];
+      Setting s = n.initial;
+      s.enable = m_enable[i];
+      if (n.kind == "mux") {
+        s.select = m_select[i];
+      }
+      for (const auto &[key, chosen] : m_chosen[i]) {
+        if (n.domains.count(key)) {
+          s.factors[key] = chosen;
+        }
+      }
+      if (n.kind == "regulator" && !n.fixed.count("level")) {
+        s.level.clear(); // the lowest that runs the clocks
+      }
+      if (s.enable || !s.select.empty() || !s.factors.empty() ||
+          !s.level.empty()) {
+        out[n.name] = s;
+      }
+    }
+    return out;
+  }
+
+  void leaf() {
+    Score score;
+    if (!scoreOf(m_order.size() - 1, score) ||
+        (m_found && !better(score, m_best))) {
+      return;
+    }
+    Settings settings = current();
+    ClockTreeResult result;
+    Evaluator evaluator(m_hw, result, &settings);
+    result.ok = evaluator.run();
+    std::string why = result.error;
+    if (result.ok && score.unmet == 0 && !m_console.empty()) {
+      const PeripheralClock pclk =
+          peripheralClock(m_hw, result, m_console, {{"baud", m_baud}});
+      why = pclk.ok ? std::string() : pclk.error;
+    }
+    if (result.ok && why.empty() &&
+        !listItems(m_hw.property("clockSequence")).empty()) {
+      const ClockStartPlan plan = planClockStart(m_hw, result);
+      why = plan.ok ? std::string() : plan.error;
+    }
+    if (!result.ok || !why.empty()) {
+      m_rejected = why;
+      return;
+    }
+    m_found = true;
+    m_best = score;
+    m_bestSettings = std::move(settings);
+    m_bestResult = std::move(result);
+  }
+
+  // ------------------------------------------------------------------
+  // What the errors say
+
+  std::string withoutName(const std::string &message) const {
+    const std::string prefix = m_hw.name() + ": ";
+    return message.compare(0, prefix.size(), prefix) == 0
+               ? message.substr(prefix.size())
+               : message;
+  }
+
+  std::string fixedNote() const {
+    std::vector<std::string> keys;
+    for (const auto &[node, fixed] : m_fixed) {
+      for (const auto &key : fixed) {
+        keys.push_back(node + " " + key);
+      }
+    }
+    return keys.empty() ? std::string()
+                        : "; " + m_requestLayer + " gives " + joined(keys) +
+                              ", which stay as they are";
+  }
+
+  std::string nothingFound() const {
+    if (m_gaveUp) {
+      return "the clock solver gave up after " + std::to_string(kSolverSteps) +
+             " steps without finding settings for the clock requests; give "
+             "more of them in " + m_requestLayer + " (clockSettings)";
+    }
+    if (!m_rejected.empty()) {
+      return "no clock settings for the clock requests pass the checks; the "
+             "last the solver tried failed: " +
+             withoutName(m_rejected);
+    }
+    ClockTreeResult given;
+    Evaluator evaluator(m_hw, given);
+    const bool ok = evaluator.run();
+    return "no clock settings run within the clock tree's limits" +
+           fixedNote() +
+           (ok ? std::string() : " (as given: " + withoutName(given.error) + ")");
+  }
+
+  // Why the best candidate misses, and what it would set.
+  std::string closest() const {
+    std::vector<std::string> misses;
+    std::set<std::string> path;
+    for (const auto &r : m_requests) {
+      const ClockNode *node = m_bestResult.node(m_nodes[r.node].name);
+      if (!node) {
+        continue;
+      }
+      for (const ClockNode *n : m_bestResult.path(node->name)) {
+        path.insert(n->name);
+      }
+      if (!node->hz) {
+        misses.push_back(node->name + " has no clock (" + r.what + ")");
+        continue;
+      }
+      const std::string is = node->name + " is " + hz(*node->hz);
+      if (r.kind == Request::Kind::Range) {
+        if (r.range.min && *node->hz < *r.range.min) {
+          misses.push_back(is + ", below the " + hz(*r.range.min) + " " +
+                           r.what + " needs");
+        } else if (r.range.max && *node->hz > *r.range.max) {
+          misses.push_back(is + ", above the " + hz(*r.range.max) + " " +
+                           r.what + " takes");
+        }
+      } else if (r.kind == Request::Kind::Exact) {
+        const double f = double(r.frequency);
+        double off = std::abs(double(*node->hz) - f) / f * 1e6;
+        std::string accuracy;
+        if (r.countAccuracy && node->accuracyPpm) {
+          off += double(*node->accuracyPpm);
+          accuracy = " +/- " + std::to_string(*node->accuracyPpm) + " ppm";
+        }
+        const bool met = off <= double(r.tolerance) &&
+                         (r.tolerance > 0 || (node->exact &&
+                                              *node->hz == r.frequency));
+        if (!met) {
+          misses.push_back(
+              is + accuracy + ", but " + r.what + " asks for " +
+              hz(r.frequency) +
+              (r.tolerance ? " within " + std::to_string(r.tolerance) + " ppm"
+                           : std::string(" exactly")));
+        }
+      }
+    }
+    std::vector<std::string> settings;
+    for (const auto &n : m_nodes) {
+      auto it = m_bestSettings.find(n.name);
+      if (path.count(n.name) && it != m_bestSettings.end()) {
+        settings.push_back(settingText(n.name, it->second));
+      }
+    }
+    std::string text = "no clock settings meet the clock requests. The "
+                       "closest: ";
+    for (size_t i = 0; i < misses.size(); ++i) {
+      text += (i ? "; " : "") + misses[i];
+    }
+    if (!settings.empty()) {
+      text += ", with " + joined(settings);
+    }
+    return text + fixedNote() +
+           ". Change the request, or the settings that rule it out";
+  }
+
+  const ResolvedHardware &m_hw;
+  std::map<std::string, int64_t> m_supplies;
+  std::string m_error;
+  std::vector<Node> m_nodes;
+  std::map<std::string, size_t> m_index;
+  std::map<std::string, std::set<std::string>> m_fixed;
+  std::string m_requestLayer;
+  std::vector<Regulator> m_regulators;
+  std::vector<Request> m_requests;
+  std::string m_console;
+  int64_t m_baud = 115200;
+  std::optional<size_t> m_core;
+  std::vector<size_t> m_roots; // nodes that need a clock
+  std::vector<size_t> m_order, m_pos;
+  std::vector<size_t> m_scope;                   // the muxes tried
+  std::vector<std::vector<std::string>> m_options; // their inputs to try
+
+  // One combination of the muxes
+  std::vector<std::string> m_select;
+  std::vector<std::optional<bool>> m_enable;
+  std::vector<char> m_needed;
+  std::vector<std::optional<int64_t>> m_accuracy;
+  std::set<size_t> m_requestPlls;
+  int m_baseChanges = 0;
+
+  // The search
+  std::vector<std::optional<Rate>> m_rate;
+  std::vector<std::optional<Rate>> m_reference;
+  std::vector<std::map<std::string, int64_t>> m_chosen;
+  std::vector<Span> m_span;
+  int64_t m_steps = 0;
+  bool m_gaveUp = false;
+
+  bool m_found = false;
+  Score m_best;
+  Settings m_bestSettings;
+  ClockTreeResult m_bestResult;
+  std::string m_rejected;
+};
+
+// What a solved tree depends on, for the cache: the build evaluates the
+// same hardware several times.
+std::string solverKey(const ResolvedHardware &hw) {
+  std::string key = hw.name();
+  for (const char *name :
+       {"clockTree", "clockSettings", "clockRequests", "clockSequence",
+        "coreClock", "supplies", "supplyLimits", "console", "peripherals"}) {
+    const ASTNode value = hw.property(name);
+    key += std::string("\n") + name + "=" + (value ? value->toText() : "");
+  }
+  for (const auto &layer : hw.chain()) {
+    key += "\n" + layer.name;
+    for (const char *name : {"clockSettings", "clockRequests"}) {
+      const ASTNode value = layer.declaration->getPropertyValue(name);
+      key += value ? value->toText() : "";
+    }
+  }
+  return key;
+}
+
 } // namespace
 
 const ClockNode *ClockTreeResult::node(const std::string &name) const {
@@ -2111,10 +3415,40 @@ bool hasClockTree(const ResolvedHardware &hw) {
 }
 
 ClockTreeResult evaluateClockTree(const ResolvedHardware &hw) {
-  ClockTreeResult result;
-  Evaluator evaluator(hw, result);
-  result.ok = evaluator.run();
+  if (listItems(hw.property("clockRequests")).empty()) {
+    ClockTreeResult result;
+    Evaluator evaluator(hw, result);
+    result.ok = evaluator.run();
+    return result;
+  }
+  // A build asks for the same tree several times (the core clock, the
+  // console, the start-up), and the search is the slow part.
+  static std::mutex mutex;
+  static std::map<std::string, ClockTreeResult> solved;
+  const std::string key = solverKey(hw);
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = solved.find(key);
+    if (it != solved.end()) {
+      return it->second;
+    }
+  }
+  ClockTreeResult result = Solver(hw).run();
+  std::lock_guard<std::mutex> lock(mutex);
+  if (solved.size() >= 64) {
+    solved.clear();
+  }
+  solved[key] = result;
   return result;
+}
+
+std::string clockSettingsText(const ClockTreeResult &tree) {
+  std::string text = "clockSettings: [\n";
+  for (size_t i = 0; i < tree.settings.size(); ++i) {
+    text += "    " + tree.settings[i] +
+            (i + 1 < tree.settings.size() ? ",\n" : "\n");
+  }
+  return text + "]";
 }
 
 CoreClock coreClock(const ResolvedHardware &hw) {
