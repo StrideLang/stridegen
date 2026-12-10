@@ -387,7 +387,7 @@ TEST(ClockTree, Stm32SequencesMatchTheOldRuntime) {
       M(0x40023800, 0x01000000, 0),          W(0x40023800, 0x02000000, 0),
       M(0x40023804, 0x0F437FFF, 0x07005410),
       M(0x40023800, 0, 0x01000000),          W(0x40023800, 0x02000000, 0x02000000),
-      M(0x40023C00, 0x70F, 0x705),           W(0x40023C00, 0xF, 0x5),
+      M(0x40023C00, 0x707, 0x705),           W(0x40023C00, 0x7, 0x5),
       M(0x40023808, 0xFCF0, 0x9400),
       M(0x40023808, 0x3, 0x2),               W(0x40023808, 0xC, 0x8)};
   EXPECT_EQ(operations(resolver, "STM32F4Discovery", error), f4) << error;
@@ -734,9 +734,9 @@ TEST(ClockTree, SupplyVoltageLimitsTheClocks) {
   // 1.9 V the flash runs at most 160 MHz.
   std::string error;
   auto disco = operations(resolver, "Disco2v5", error);
-  EXPECT_TRUE(contains(disco, M(0x40023C00, 0x70F, 0x706))) << error;
+  EXPECT_TRUE(contains(disco, M(0x40023C00, 0x707, 0x706))) << error;
   EXPECT_TRUE(contains(operations(resolver, "STM32F4Discovery", error),
-                       M(0x40023C00, 0x70F, 0x705)))
+                       M(0x40023C00, 0x707, 0x705)))
       << error; // the board's 3.0 V
   expectError("Disco1v9", "Hclk runs at 168 MHz, faster than setWaitStates "
                           "allows (up to 160 MHz at vdd 1.9 V)");
