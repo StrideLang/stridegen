@@ -2527,11 +2527,45 @@ int CodeValidator::getEntityDataSize(
   if (ports.empty()) {
     return 0;
   }
-  int size = CodeAnalysis::getNodeNumOutputs(ports.front()->getValue(), scope,
-                                             m_tree, errors);
+  // A port the schema types as a list (a constrainedList, _List...) holds one
+  // list for the whole array, not one value per element, so its length says
+  // nothing about the array's size: boardSection Hexes[19] { dice: [A, B] }.
+  auto typeDecl = ASTQuery::findTypeDeclaration(declaration, scope, m_tree);
+  auto takesOneList = [&](const std::shared_ptr<PropertyNode> &port) {
+    if (!typeDecl) {
+      return false;
+    }
+    for (const auto &validType : ASTQuery::getValidTypesForPort(
+             typeDecl, port->getName(), scope, m_tree)) {
+      if (validType->getNodeType() == AST::Declaration &&
+          std::static_pointer_cast<DeclarationNode>(validType)
+                  ->getEntityType() == "constrainedList") {
+        return true;
+      }
+      if (validType->getNodeType() == AST::Entity) {
+        const auto &name =
+            std::static_pointer_cast<EntityNode>(validType)->getName();
+        if (name == "_List" || name == "_ExplicitList" ||
+            name == "_GeneratorRange") {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  int size = 1;
+  bool first = true;
   for (const auto &port : ports) {
+    if (takesOneList(port)) {
+      continue;
+    }
     int newSize = CodeAnalysis::getNodeNumOutputs(port->getValue(), scope,
                                                   m_tree, errors);
+    if (first) {
+      size = newSize;
+      first = false;
+      continue;
+    }
     if (size == 1 && newSize > 0) {
       size = newSize;
     }
