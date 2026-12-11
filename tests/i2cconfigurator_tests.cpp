@@ -189,7 +189,7 @@ TestSensor::ReadId(device: TestI2cRig::Imu) >> ChipId;
         ASSERT_NE(dev, nullptr);
         ASSERT_EQ(dev->getNodeType(), AST::Int);
         EXPECT_EQ(std::static_pointer_cast<ValueNode>(dev)->getIntValue(),
-                  (1 << 16) | 0x68);
+                  (1 << 10) | 0x68);
         foundPackedCall = true;
       }
     }

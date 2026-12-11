@@ -310,8 +310,12 @@ void I2cConfigurator::processI2c() {
     return domName.empty() ? std::string("RootDomain") : domName;
   };
 
+  // Pack (busId, address) into a positive 15-bit descriptor handle so it fits
+  // in both 16-bit Int (AVR) and 32-bit Int (ARM/Linux):
+  //   bits 0..9  = I2C address (7-bit or 10-bit, 0..1023)
+  //   bits 10..14 = busId (0..31)
   auto packHandle = [](int64_t busId, int64_t address) -> int64_t {
-    return ((busId & 0xFFFF) << 16) | (address & 0xFFFF);
+    return ((busId & 0x1F) << 10) | (address & 0x3FF);
   };
 
   // Lower module-local `i2cDevice Device {}` entities into `signal Device {
