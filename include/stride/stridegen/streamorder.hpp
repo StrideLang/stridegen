@@ -22,6 +22,8 @@ struct StreamOrderEntry {
   std::string filename;
   int line = -1;
   int column = -1;
+  int endLine = -1; // the line of its ';', for streams on several lines
+  int endColumn = -1;
   size_t textPosition = 0; // its place in the text, from 0
   double rate = -1.0;      // Hz; -1 when it runs at the domain's rate
   std::vector<std::string> reads;
@@ -55,8 +57,10 @@ public:
   //   - OtherRateRead, at a stream that reads an entity a stream at another
   //     rate writes;
   //   - and the state machine and reaction warnings of step 5.
-  // A PreviousTickRead whose stream can move below the writer without
-  // changing any other value has moveBelowLine set.
+  // Each warning spans its stream: lineNumber/columnNumber to
+  // endLineNumber/endColumnNumber. A PreviousTickRead whose stream can move
+  // below the writer without changing any other value has moveBelowLine
+  // set: the writer's last line, so the stream goes after all of it.
   static std::vector<LangError> warnings(const ASTNode &tree,
                                          bool includeLibrary = false);
 };

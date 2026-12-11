@@ -1243,6 +1243,39 @@ U >> Poke();
   EXPECT_EQ(warnings[1].moveBelowLine, -1);
 }
 
+// A stream written on several lines: the order and the warnings give where
+// it ends, and the move fix goes below the writer's last line
+TEST(Resolver, StreamOrderStreamsOnSeveralLines) {
+  std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+signal B { type: Int default: 0 domain: OrderDom }
+signal C { type: Int default: 0 domain: OrderDom }
+signal X { type: Int default: 0 domain: OrderDom }
+
+B + X
+  >> C;
+5
+  + 1
+  >> X;
+)";
+  ASTNode tree;
+  streamRunOrder(code, "OrderDom", &tree);
+  const auto containers = StreamOrder::containers(tree);
+  ASSERT_EQ(containers.size(), 1u);
+  ASSERT_EQ(containers[0].streams.size(), 2u);
+  EXPECT_EQ(containers[0].streams[0].line, 7);
+  EXPECT_EQ(containers[0].streams[0].endLine, 8);
+  EXPECT_EQ(containers[0].streams[1].line, 9);
+  EXPECT_EQ(containers[0].streams[1].endLine, 11);
+
+  const auto warnings =
+      warningsOfType(StreamOrder::warnings(tree), LangError::PreviousTickRead);
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_EQ(warnings[0].lineNumber, 7);
+  EXPECT_EQ(warnings[0].endLineNumber, 8);
+  EXPECT_EQ(warnings[0].moveBelowLine, 11);
+}
+
 // A read of an entity written at another rate says which value it sees
 TEST(Resolver, StreamOrderOtherRateRead) {
   std::string code = R"(

@@ -247,6 +247,11 @@ bool collide(const Target &a, const Target &b) {
   return a.name == b.name && (a.whole || b.whole || a.key == b.key);
 }
 
+// The line of a node's end, or its first line when the parser recorded none
+int lastLine(const ASTNode &node) {
+  return node->getEndLine() > 0 ? node->getEndLine() : node->getLine();
+}
+
 LangError warningAt(LangError::ErrorType type, const ASTNode &stream,
                     std::vector<std::string> tokens) {
   LangError warning;
@@ -256,6 +261,8 @@ LangError warningAt(LangError::ErrorType type, const ASTNode &stream,
   warning.filename = stream->getFilename();
   warning.lineNumber = stream->getLine();
   warning.columnNumber = stream->getColumn();
+  warning.endLineNumber = lastLine(stream);
+  warning.endColumnNumber = stream->getEndColumn();
   return warning;
 }
 
@@ -934,7 +941,7 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
                             {read.name, writerLine, blockerText});
         if (blockers.empty() &&
             streams[read.writer]->getLine() != streams[i]->getLine()) {
-          warning.moveBelowLine = streams[read.writer]->getLine();
+          warning.moveBelowLine = lastLine(streams[read.writer]);
         }
         found.push_back(std::move(warning));
       }
@@ -1045,6 +1052,8 @@ StreamOrder::containers(const ASTNode &tree, bool includeLibrary) {
         entry.filename = normalizedPath(stream->getFilename());
         entry.line = stream->getLine();
         entry.column = stream->getColumn();
+        entry.endLine = lastLine(stream);
+        entry.endColumn = stream->getEndColumn();
         entry.rate = rate > 0.0 ? rate : -1.0;
         for (const char *prop : {"reads", "writes"}) {
           auto &names = std::string(prop) == "reads" ? entry.reads : entry.writes;

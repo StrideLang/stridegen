@@ -830,6 +830,13 @@ DomainResolver::sliceStreamByDomain(const std::shared_ptr<StreamNode> &stream,
       left = right = nullptr;
     }
   }
+  // Each piece is where the stream was written: its first line and column
+  // and its end, which tools (stream order, editors) point at
+  for (const ASTNode &piece : streams) {
+    if (piece && piece->getNodeType() == AST::Stream) {
+      piece->copyLocationFrom(*stream);
+    }
+  }
   return streams;
 }
 
