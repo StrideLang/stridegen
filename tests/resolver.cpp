@@ -1128,6 +1128,20 @@ D >> E;
             std::string::npos)
       << report;
   EXPECT_NE(report.find("reads: B   writes: C"), std::string::npos) << report;
+
+  // The same as data, for editors
+  const auto containers = StreamOrder::containers(tree);
+  ASSERT_EQ(containers.size(), 1u);
+  EXPECT_EQ(containers[0].kind, "domain");
+  EXPECT_EQ(containers[0].name, "OrderDom");
+  ASSERT_EQ(containers[0].streams.size(), 3u);
+  const auto &moved = containers[0].streams[1];
+  EXPECT_EQ(moved.line, 11);
+  EXPECT_EQ(moved.text, "D >> E;");
+  EXPECT_EQ(moved.textPosition, 2u);
+  EXPECT_EQ(moved.reads, (std::vector<std::string>{"D"}));
+  EXPECT_EQ(moved.writes, (std::vector<std::string>{"E"}));
+  EXPECT_EQ(containers[0].streams[2].textPosition, 1u);
 }
 
 // --warn-order: a read above the write gets the previous tick's value, and
@@ -1165,10 +1179,13 @@ signal Arr[2] { type: Int default: 0 domain: OrderDom }
   EXPECT_EQ(warnings[0].severity, LangError::Warning);
   EXPECT_EQ(warnings[0].lineNumber, 9);
   EXPECT_EQ(warnings[0].errorTokens,
-            (std::vector<std::string>{"X", "10"}));
+            (std::vector<std::string>{"X", "10", ""}));
+  // Nothing between it and line 10 shares an entity with it
+  EXPECT_EQ(warnings[0].moveBelowLine, 10);
   EXPECT_EQ(warnings[1].type, LangError::SeveralWriters);
   EXPECT_EQ(warnings[1].lineNumber, 11);
   EXPECT_EQ(warnings[1].errorTokens, (std::vector<std::string>{"C", "9"}));
+  EXPECT_EQ(warnings[1].moveBelowLine, -1);
 }
 
 namespace {
@@ -1184,6 +1201,101 @@ std::vector<LangError> warningsOfType(const std::vector<LangError> &all,
   return some;
 }
 } // namespace
+
+// The move a previous-tick read offers, only where it changes no other
+// value: not past a stream that reads what it writes, nor past a call with
+// an effect in common
+TEST(Resolver, StreamOrderMoveFix) {
+  std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+platformModule Poke { inputs: [Int] outputs: [] }
+signal Y { type: Int default: 0 domain: OrderDom }
+signal Z { type: Int default: 0 domain: OrderDom }
+signal W { type: Int default: 0 domain: OrderDom }
+signal V { type: Int default: 0 domain: OrderDom }
+signal U { type: Int default: 0 domain: OrderDom }
+
+Y >> Z;
+Z >> W;
+7 >> Y;
+V >> Poke();
+U >> Poke();
+5 >> V;
+)";
+  ASTNode tree;
+  streamRunOrder(code, "OrderDom", &tree);
+  const auto warnings =
+      warningsOfType(StreamOrder::warnings(tree), LangError::PreviousTickRead);
+  ASSERT_EQ(warnings.size(), 2u);
+  // Below line 12, Z >> W would read this tick's Z instead of the last
+  EXPECT_EQ(warnings[0].lineNumber, 10);
+  EXPECT_EQ(warnings[0].errorTokens,
+            (std::vector<std::string>{"Y", "12", "line 11"}));
+  EXPECT_EQ(warnings[0].moveBelowLine, -1);
+  EXPECT_NE(warnings[0].getMessage().find(
+                "moving this stream below line 12 would also change what it "
+                "shares with line 11"),
+            std::string::npos);
+  // Both calls act on Poke's undeclared effects, so they keep their order
+  EXPECT_EQ(warnings[1].lineNumber, 13);
+  EXPECT_EQ(warnings[1].errorTokens,
+            (std::vector<std::string>{"V", "15", "line 14"}));
+  EXPECT_EQ(warnings[1].moveBelowLine, -1);
+}
+
+// A read of an entity written at another rate says which value it sees
+TEST(Resolver, StreamOrderOtherRateRead) {
+  std::string code = R"(
+_domainDefinition RateDom { rate: 100 }
+signal Tick { type: Int default: 0 rate: 100 domain: RateDom }
+signal Slow { type: Int default: 0 rate: 25 domain: RateDom }
+signal SlowSeenAbove { type: Int default: 0 rate: 100 domain: RateDom }
+signal SlowSeenBelow { type: Int default: 0 rate: 100 domain: RateDom }
+signal Fast { type: Int default: 0 rate: 400 domain: RateDom }
+signal FastSeenBelow { type: Int default: 0 rate: 100 domain: RateDom }
+signal SlowOut { type: Int default: 0 domain: RateDom }
+
+Tick + 1 >> Tick;
+Slow >> SlowSeenAbove;
+Tick >> Slow;
+Fast + 1 >> Fast;
+Slow >> SlowSeenBelow;
+Fast >> FastSeenBelow;
+Slow >> SlowOut;
+)";
+  ASTNode tree;
+  streamRunOrder(code, "RateDom", &tree);
+  const auto warnings =
+      warningsOfType(StreamOrder::warnings(tree), LangError::OtherRateRead);
+  // Slow >> SlowOut runs at 25 Hz: SlowOut takes Slow's rate
+  ASSERT_EQ(warnings.size(), 4u);
+  EXPECT_EQ(warnings[0].lineNumber, 12);
+  EXPECT_EQ(warnings[0].errorTokens,
+            (std::vector<std::string>{
+                "Slow", "13", "25", "100",
+                "this stream sees the value line 13 wrote when it last ran, 1 "
+                "to 4 ticks old at 100 Hz"}));
+  // Tick >> Slow: a 25 Hz stream reading the domain-rate Tick above it
+  EXPECT_EQ(warnings[1].lineNumber, 13);
+  EXPECT_EQ(warnings[1].errorTokens,
+            (std::vector<std::string>{
+                "Tick", "11", "100", "25",
+                "this stream sees only the last of every 4 values line 11 "
+                "writes"}));
+  EXPECT_EQ(warnings[2].lineNumber, 15);
+  EXPECT_EQ(warnings[2].errorTokens[4],
+            "this stream sees the value line 13 wrote when it last ran, 0 to "
+            "3 ticks old at 100 Hz");
+  EXPECT_EQ(warnings[3].lineNumber, 16);
+  EXPECT_EQ(warnings[3].errorTokens,
+            (std::vector<std::string>{
+                "Fast", "14", "400", "100",
+                "this stream sees only the last of every 4 values line 14 "
+                "writes"}));
+  EXPECT_EQ(warnings[3].getMessage(),
+            "'Fast' is written at 400 Hz by line 14 and read here at 100 Hz; "
+            "this stream sees only the last of every 4 values line 14 writes");
+}
 
 // A reaction runs where its stream is (state_machines.md section 4): a
 // trigger set below it is cleared before it runs again, and what it reads
@@ -1221,7 +1333,7 @@ switch Flags[4] { domain: OrderDom default: off }
   const auto previous = warningsOfType(warnings, LangError::PreviousTickRead);
   ASSERT_EQ(previous.size(), 1u);
   EXPECT_EQ(previous[0].lineNumber, 12);
-  EXPECT_EQ(previous[0].errorTokens, (std::vector<std::string>{"Val", "14"}));
+  EXPECT_EQ(previous[0].errorTokens, (std::vector<std::string>{"Val", "14", ""}));
 }
 
 // The state machine warnings of step 5 (state_machines.md section 4)

@@ -14,9 +14,36 @@ namespace strd {
 // they run, each with its source line, what it reads and writes, and its
 // place in the text when the scheduler moved it. The tree must have been
 // through CodeResolver (ConnectionAndDependencyAnalyzer's streamStages).
+// One stream in the order it runs, for tools that show the order beside
+// the code (Whitebox, the MCP explain tool)
+struct StreamOrderEntry {
+  ASTNode stream;
+  std::string text; // the stream on one line
+  std::string filename;
+  int line = -1;
+  int column = -1;
+  size_t textPosition = 0; // its place in the text, from 0
+  double rate = -1.0;      // Hz; -1 when it runs at the domain's rate
+  std::vector<std::string> reads;
+  std::vector<std::string> writes;
+};
+
+// A module or domain's streams, in the order they run
+struct StreamOrderContainer {
+  std::string kind; // "domain", "module", ...
+  std::string name;
+  std::string filename;
+  int line = -1;
+  std::vector<StreamOrderEntry> streams;
+};
+
 class StreamOrder {
 public:
   // includeLibrary: also the modules of strideroot and other imported files
+  static std::vector<StreamOrderContainer>
+  containers(const ASTNode &tree, bool includeLibrary = false);
+
+  // containers() written for people, as `stride compile --show-order` prints
   static std::string report(const ASTNode &tree, bool includeLibrary = false);
 
   // Streams that are legal but easy to misread, as warnings
@@ -24,7 +51,12 @@ public:
   //   - PreviousTickRead, at a stream that reads an entity a stream below it
   //     writes (and that it doesn't write itself first);
   //   - SeveralWriters, at each stream that writes an entity an earlier
-  //     stream also writes.
+  //     stream also writes;
+  //   - OtherRateRead, at a stream that reads an entity a stream at another
+  //     rate writes;
+  //   - and the state machine and reaction warnings of step 5.
+  // A PreviousTickRead whose stream can move below the writer without
+  // changing any other value has moveBelowLine set.
   static std::vector<LangError> warnings(const ASTNode &tree,
                                          bool includeLibrary = false);
 };

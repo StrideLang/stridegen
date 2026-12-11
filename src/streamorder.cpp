@@ -7,9 +7,11 @@
 #include "stride/parser/propertynode.h"
 #include "stride/parser/streamnode.h"
 #include "stride/parser/valuenode.h"
+#include "stride/stridegen/codeanalysis.hpp"
 #include "stride/utils/astquery.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <set>
 #include <sstream>
@@ -44,21 +46,6 @@ std::string oneLine(const ASTNode &stream) {
   return out;
 }
 
-std::string nameList(const ASTNode &list) {
-  std::string out;
-  if (!list) {
-    return out;
-  }
-  for (const auto &child : list->getChildren()) {
-    const std::string name = ASTQuery::getNodeName(child);
-    if (name.empty()) {
-      continue;
-    }
-    out += (out.empty() ? "" : ", ") + name;
-  }
-  return out;
-}
-
 std::string ordinal(size_t n) {
   const size_t lastTwo = n % 100;
   const char *suffix = "th";
@@ -80,11 +67,6 @@ std::string ordinal(size_t n) {
   return std::to_string(n) + suffix;
 }
 
-struct Entry {
-  ASTNode stream;
-  double stageRate = -1.0;
-};
-
 std::set<std::string> nameSet(const ASTNode &list) {
   std::set<std::string> names;
   if (!list) {
@@ -99,27 +81,40 @@ std::set<std::string> nameSet(const ASTNode &list) {
   return names;
 }
 
+struct Container {
+  std::shared_ptr<DeclarationNode> decl;
+  std::vector<ASTNode> streams;    // in text order
+  std::map<AST *, double> rates;   // each stream's stage rate, -1 if none
+};
+
 // The streams of each module and domain that has streams, in text order;
 // only those with a stream in the program's file unless includeLibrary
-std::vector<std::vector<ASTNode>> containersInTextOrder(const ASTNode &tree,
-                                                        bool includeLibrary) {
-  std::vector<std::vector<ASTNode>> containers;
+std::vector<Container> containersInTextOrder(const ASTNode &tree,
+                                             bool includeLibrary) {
+  std::vector<Container> containers;
   const std::string programFile = normalizedPath(tree->getFilename());
   for (const auto &child : tree->getChildren()) {
     if (!child || (child->getNodeType() != AST::Declaration &&
                    child->getNodeType() != AST::ArrayDeclaration)) {
       continue;
     }
-    auto stages = std::static_pointer_cast<DeclarationNode>(child)
-                      ->getCompilerProperty("streamStages");
+    auto decl = std::static_pointer_cast<DeclarationNode>(child);
+    auto stages = decl->getCompilerProperty("streamStages");
     if (!stages) {
       continue;
     }
-    std::vector<ASTNode> streams;
+    Container container;
+    container.decl = decl;
+    std::vector<ASTNode> &streams = container.streams;
     bool inProgram = false;
     for (const auto &stage : stages->getChildren()) {
+      double rate = -1.0;
+      if (auto rateNode = stage->getCompilerProperty("rate")) {
+        rate = std::static_pointer_cast<ValueNode>(rateNode)->toReal();
+      }
       for (const auto &stream : stage->getChildren()) {
         if (stream) {
+          container.rates[stream.get()] = rate;
           streams.push_back(stream);
           inProgram = inProgram ||
                       normalizedPath(stream->getFilename()) == programFile;
@@ -136,9 +131,70 @@ std::vector<std::vector<ASTNode>> containersInTextOrder(const ASTNode &tree,
                        }
                        return a->getColumn() < b->getColumn();
                      });
-    containers.push_back(std::move(streams));
+    containers.push_back(std::move(container));
   }
   return containers;
+}
+
+std::string hertz(double rate) {
+  std::ostringstream out;
+  out << rate;
+  return out.str();
+}
+
+// Whether the nodes a stream writes have more than one rate, as in
+// Fast + 1 >> Fast >> Slow: its writes then happen at different rates, and
+// no one rate describes the stream. The first node is read, and has the
+// rate of what wrote it.
+bool mixedRates(const ASTNode &stream, const ASTNode &tree) {
+  if (!stream || stream->getNodeType() != AST::Stream) {
+    return false;
+  }
+  StreamNodeIterator it(std::static_pointer_cast<StreamNode>(stream));
+  double first = -1.0;
+  bool start = true;
+  while (it.hasNext()) {
+    ASTNode node = it.next();
+    if (start) {
+      start = false;
+      continue;
+    }
+    const double rate = node ? CodeAnalysis::getNodeRate(node, {}, tree) : -1.0;
+    if (rate <= 0.0) {
+      continue;
+    }
+    if (first <= 0.0) {
+      first = rate;
+    } else if (std::abs(rate - first) > 1e-9) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Which value a stream at readerRate sees of one written at writerRate,
+// when the writer runs above it in the text (writerAbove) or below
+std::string otherRateValue(double writerRate, double readerRate,
+                           bool writerAbove, int writerLine) {
+  const std::string line = std::to_string(writerLine);
+  if (writerRate < readerRate) {
+    // The writer runs once in every n of this stream's runs and holds its
+    // value between, so the value is up to n runs old
+    const int n = static_cast<int>(std::ceil(readerRate / writerRate - 1e-9));
+    const int oldest = writerAbove ? n - 1 : n;
+    const int newest = writerAbove ? 0 : 1;
+    return "this stream sees the value line " + line + " wrote when it last ran, " +
+           std::to_string(newest) + " to " + std::to_string(oldest) +
+           " ticks old at " + hertz(readerRate) + " Hz";
+  }
+  // The writer runs several times for each run of this stream
+  std::string seen = "this stream sees only the last of every " +
+                     hertz(writerRate / readerRate) + " values line " + line +
+                     " writes";
+  if (!writerAbove) {
+    seen += ", from before this tick";
+  }
+  return seen;
 }
 
 // What a stream writes as its own nodes, after the first: a block as its
@@ -736,7 +792,8 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
           std::static_pointer_cast<DeclarationNode>(child)->getName());
     }
   }
-  for (const auto &streams : containersInTextOrder(tree, includeLibrary)) {
+  for (const auto &container : containersInTextOrder(tree, includeLibrary)) {
+    const auto &streams = container.streams;
     std::vector<std::set<std::string>> reads;
     std::vector<std::set<std::string>> writes;
     std::vector<std::vector<Target>> targets;
@@ -761,11 +818,72 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
         }
       }
     }
+    // Each stream's rate, -1 where rates don't apply: a one-shot domain, or
+    // a stream whose nodes have several rates
+    double domainRate = -1.0;
+    const std::string containerType = container.decl->getEntityType();
+    const bool isDomain = containerType == "_domainDefinition" ||
+                          containerType == "gameDefinition";
+    if (isDomain) {
+      domainRate = ASTQuery::getDomainDefaultRate(container.decl);
+    }
+    std::vector<double> rates;
+    for (const auto &stream : streams) {
+      double rate = container.rates.at(stream.get());
+      if (rate <= 0.0) {
+        rate = domainRate;
+      }
+      if ((isDomain && domainRate <= 0.0) || mixedRates(stream, tree)) {
+        rate = -1.0;
+      }
+      rates.push_back(rate);
+    }
+
+    // Whether stream i can move to just below stream j (i < j) and change
+    // no value but those of the names in `fixed`: the lines of the streams
+    // it would cross that keep it, empty if none
+    auto blockersOfMove = [&](size_t i, size_t j,
+                              const std::set<std::string> &fixed) {
+      std::vector<int> lines;
+      for (size_t k = i + 1; k <= j; ++k) {
+        bool shares = false;
+        bool blocks = false;
+        for (const auto &name : reads[i]) {
+          if (writes[k].count(name)) {
+            shares = true;
+            blocks = blocks || !fixed.count(name);
+          }
+        }
+        for (const auto &name : writes[i]) {
+          if (reads[k].count(name) || writes[k].count(name)) {
+            shares = blocks = true;
+          }
+        }
+        // An edge with no entity in common is a resource or a subdomain call
+        if (!shares) {
+          if (auto deps = streams[k]->getCompilerProperty("dependencies")) {
+            for (const auto &dep : deps->getChildren()) {
+              blocks = blocks || dep == streams[i];
+            }
+          }
+        }
+        if (blocks) {
+          lines.push_back(streams[k]->getLine());
+        }
+      }
+      return lines;
+    };
+
     for (size_t i = 0; i < streams.size(); ++i) {
       // A read of what the stream writes itself is of its own value. A
       // later writer that reads the name too updates it from its last
       // value (Count + 1 >> Count), so reading first is the usual idiom.
-      std::set<std::string> reported;
+      struct BelowRead {
+        std::string name;
+        size_t writer;
+        bool trigger;
+      };
+      std::vector<BelowRead> belowReads;
       for (const auto &name : reads[i]) {
         if (writes[i].count(name)) {
           continue;
@@ -784,14 +902,79 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
           }
           // A trigger written below is cleared before this stream runs again
           const bool trigger = triggers.count(name) > 0;
-          if ((trigger || !reads[j].count(name)) &&
-              reported.insert(name).second) {
-            found.push_back(warningAt(
-                trigger ? LangError::TriggerSetBelow
-                        : LangError::PreviousTickRead,
-                streams[i], {name, std::to_string(streams[j]->getLine())}));
+          if (trigger || !reads[j].count(name)) {
+            belowReads.push_back({name, j, trigger});
           }
           break;
+        }
+      }
+      // Moving below one writer fixes the reads of every name warned here
+      // whose writer it then passes
+      std::set<std::string> warnedNames;
+      for (const auto &read : belowReads) {
+        warnedNames.insert(read.name);
+      }
+      for (const auto &read : belowReads) {
+        const std::string writerLine =
+            std::to_string(streams[read.writer]->getLine());
+        const auto blockers = blockersOfMove(i, read.writer, warnedNames);
+        std::string blockerText;
+        for (size_t b = 0; b < blockers.size(); ++b) {
+          blockerText += (b == 0 ? "" : b + 1 == blockers.size() ? " and " : ", ") +
+                         std::to_string(blockers[b]);
+        }
+        if (!blockerText.empty()) {
+          blockerText = (blockers.size() == 1 ? "line " : "lines ") + blockerText;
+        }
+        LangError warning =
+            read.trigger
+                ? warningAt(LangError::TriggerSetBelow, streams[i],
+                            {read.name, writerLine})
+                : warningAt(LangError::PreviousTickRead, streams[i],
+                            {read.name, writerLine, blockerText});
+        if (blockers.empty() &&
+            streams[read.writer]->getLine() != streams[i]->getLine()) {
+          warning.moveBelowLine = streams[read.writer]->getLine();
+        }
+        found.push_back(std::move(warning));
+      }
+
+      // A name written at another rate: the writer the stream sees is the
+      // nearest one above it, or else the last one below it (its value is
+      // from the tick before)
+      if (rates[i] > 0.0) {
+        for (const auto &name : reads[i]) {
+          if (writes[i].count(name)) {
+            continue;
+          }
+          size_t writer = streams.size();
+          bool writerAbove = false;
+          for (size_t k = i; k-- > 0;) {
+            if (writes[k].count(name)) {
+              writer = k;
+              writerAbove = true;
+              break;
+            }
+          }
+          if (!writerAbove) {
+            for (size_t k = streams.size(); k-- > i + 1;) {
+              if (writes[k].count(name)) {
+                writer = k;
+                break;
+              }
+            }
+          }
+          if (writer == streams.size() || rates[writer] <= 0.0 ||
+              std::abs(rates[writer] - rates[i]) < 1e-9) {
+            continue;
+          }
+          const int writerLine = streams[writer]->getLine();
+          found.push_back(warningAt(
+              LangError::OtherRateRead, streams[i],
+              {name, std::to_string(writerLine), hertz(rates[writer]),
+               hertz(rates[i]),
+               otherRateValue(rates[writer], rates[i], writerAbove,
+                              writerLine)}));
         }
       }
       // Streams on one line are the copies a broadcast expands into
@@ -826,10 +1009,11 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
   return found;
 }
 
-std::string StreamOrder::report(const ASTNode &tree, bool includeLibrary) {
-  std::ostringstream out;
+std::vector<StreamOrderContainer>
+StreamOrder::containers(const ASTNode &tree, bool includeLibrary) {
+  std::vector<StreamOrderContainer> result;
   if (!tree) {
-    return {};
+    return result;
   }
   const std::string programFile = normalizedPath(tree->getFilename());
 
@@ -844,78 +1028,110 @@ std::string StreamOrder::report(const ASTNode &tree, bool includeLibrary) {
       continue;
     }
 
-    std::vector<Entry> runOrder;
+    StreamOrderContainer container;
     bool inProgram = false;
-    size_t stageCount = 0;
     for (const auto &stage : stages->getChildren()) {
       double rate = -1.0;
       if (auto rateNode = stage->getCompilerProperty("rate")) {
         rate = std::static_pointer_cast<ValueNode>(rateNode)->toReal();
       }
-      ++stageCount;
       for (const auto &stream : stage->getChildren()) {
         if (!stream) {
           continue;
         }
-        runOrder.push_back({stream, rate});
-        if (normalizedPath(stream->getFilename()) == programFile) {
-          inProgram = true;
+        StreamOrderEntry entry;
+        entry.stream = stream;
+        entry.text = oneLine(stream);
+        entry.filename = normalizedPath(stream->getFilename());
+        entry.line = stream->getLine();
+        entry.column = stream->getColumn();
+        entry.rate = rate > 0.0 ? rate : -1.0;
+        for (const char *prop : {"reads", "writes"}) {
+          auto &names = std::string(prop) == "reads" ? entry.reads : entry.writes;
+          if (auto list = stream->getCompilerProperty(prop)) {
+            for (const auto &item : list->getChildren()) {
+              const std::string name = ASTQuery::getNodeName(item);
+              if (!name.empty()) {
+                names.push_back(name);
+              }
+            }
+          }
         }
+        inProgram = inProgram || entry.filename == programFile;
+        container.streams.push_back(std::move(entry));
       }
     }
-    if (runOrder.empty() || (!includeLibrary && !inProgram)) {
+    if (container.streams.empty() || (!includeLibrary && !inProgram)) {
       continue;
     }
 
     // The place each stream has in the text
-    std::vector<ASTNode> textOrder;
-    for (const auto &entry : runOrder) {
-      textOrder.push_back(entry.stream);
+    std::vector<const StreamOrderEntry *> textOrder;
+    for (const auto &entry : container.streams) {
+      textOrder.push_back(&entry);
     }
     std::stable_sort(textOrder.begin(), textOrder.end(),
-                     [](const ASTNode &a, const ASTNode &b) {
-                       if (a->getLine() != b->getLine()) {
-                         return a->getLine() < b->getLine();
+                     [](const StreamOrderEntry *a, const StreamOrderEntry *b) {
+                       if (a->line != b->line) {
+                         return a->line < b->line;
                        }
-                       return a->getColumn() < b->getColumn();
+                       return a->column < b->column;
                      });
+    for (size_t pos = 0; pos < textOrder.size(); ++pos) {
+      const_cast<StreamOrderEntry *>(textOrder[pos])->textPosition = pos;
+    }
 
-    const std::string kind = decl->getEntityType() == "_domainDefinition"
-                                 ? "domain"
-                                 : decl->getEntityType();
-    out << kind << " " << decl->getName() << " ("
-        << normalizedPath(decl->getFilename()) << ":" << decl->getLine()
-        << "), "
-        << runOrder.size() << (runOrder.size() == 1 ? " stream" : " streams")
+    container.kind = decl->getEntityType() == "_domainDefinition"
+                         ? "domain"
+                         : decl->getEntityType();
+    container.name = decl->getName();
+    container.filename = normalizedPath(decl->getFilename());
+    container.line = decl->getLine();
+    result.push_back(std::move(container));
+  }
+  return result;
+}
+
+std::string StreamOrder::report(const ASTNode &tree, bool includeLibrary) {
+  std::ostringstream out;
+  for (const auto &container : containers(tree, includeLibrary)) {
+    const auto &streams = container.streams;
+    out << container.kind << " " << container.name << " ("
+        << container.filename << ":" << container.line << "), "
+        << streams.size() << (streams.size() == 1 ? " stream" : " streams")
         << ":\n";
 
+    // Stages of one rate are merged, so a change of rate is a new stage
+    bool severalStages = false;
+    for (const auto &entry : streams) {
+      severalStages = severalStages || entry.rate != streams.front().rate;
+    }
     double currentRate = -2.0;
-    for (size_t i = 0; i < runOrder.size(); ++i) {
-      const auto &entry = runOrder[i];
-      if (stageCount > 1 && entry.stageRate != currentRate) {
-        currentRate = entry.stageRate;
+    for (size_t i = 0; i < streams.size(); ++i) {
+      const auto &entry = streams[i];
+      if (severalStages && entry.rate != currentRate) {
+        currentRate = entry.rate;
         if (currentRate > 0.0) {
           out << "  stage at " << currentRate << " Hz\n";
         } else {
           out << "  stage at the domain's rate\n";
         }
       }
-      const auto textPos =
-          std::find(textOrder.begin(), textOrder.end(), entry.stream) -
-          textOrder.begin();
-      out << "  " << (i + 1) << ". line " << entry.stream->getLine() << ": "
-          << oneLine(entry.stream);
-      if (static_cast<size_t>(textPos) != i) {
-        out << "   [written " << ordinal(textPos + 1) << "]";
+      out << "  " << (i + 1) << ". line " << entry.line << ": " << entry.text;
+      if (entry.textPosition != i) {
+        out << "   [written " << ordinal(entry.textPosition + 1) << "]";
       }
       out << "\n";
-      const std::string reads =
-          nameList(entry.stream->getCompilerProperty("reads"));
-      const std::string writes =
-          nameList(entry.stream->getCompilerProperty("writes"));
-      if (!reads.empty() || !writes.empty()) {
-        out << "       reads: " << (reads.empty() ? "-" : reads)
-            << "   writes: " << (writes.empty() ? "-" : writes) << "\n";
+      auto join = [](const std::vector<std::string> &names) {
+        std::string joined;
+        for (const auto &name : names) {
+          joined += (joined.empty() ? "" : ", ") + name;
+        }
+        return joined.empty() ? std::string("-") : joined;
+      };
+      if (!entry.reads.empty() || !entry.writes.empty()) {
+        out << "       reads: " << join(entry.reads)
+            << "   writes: " << join(entry.writes) << "\n";
       }
     }
     out << "\n";
