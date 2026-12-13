@@ -287,10 +287,13 @@ std::string escapeQuote(const std::string &s) {
   std::string out;
   out.reserve(s.size());
   for (char c : s) {
-    if (c == '"') {
-      out.push_back('\'');
-    } else {
-      out.push_back(c);
+    switch (c) {
+    case '\\': out += "\\\\"; break;
+    case '"':  out += "\\\""; break;
+    case '\n': out += "\\n"; break;
+    case '\r': out += "\\r"; break;
+    case '\t': out += "\\t"; break;
+    default:   out.push_back(c); break;
     }
   }
   return out;
