@@ -16,6 +16,7 @@ set(STRIDEGEN_SRC
   src/hardwareresolver.cpp
   src/clocktree.cpp
   src/registercheck.cpp
+  src/registergen.cpp
   src/componentmanifest.cpp
   src/componentregistry.cpp
   src/componentintegrity.cpp
@@ -48,6 +49,7 @@ set(STRIDEGEN_HEADERS
   include/stride/stridegen/hardwareresolver.hpp
   include/stride/stridegen/clocktree.hpp
   include/stride/stridegen/registercheck.hpp
+  include/stride/stridegen/registergen.hpp
   include/stride/stridegen/componentmanifest.hpp
   include/stride/stridegen/componentregistry.hpp
   include/stride/stridegen/componentintegrity.hpp

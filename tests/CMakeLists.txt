@@ -27,6 +27,7 @@ set(TEST_SOURCES
   i2cconfigurator_tests.cpp
   clocktree_tests.cpp
   registercheck_tests.cpp
+  registergen_tests.cpp
   pin_reservation_tests.cpp
   component_tests.cpp
 )
