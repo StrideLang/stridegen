@@ -404,6 +404,23 @@ std::vector<ASTNode> getEntityOrArrayDataTypes(const ASTNode &node,
         CodeAnalysis::getDataTypeForDeclaration(decl, scope, tree), __FILE__,
         __LINE__)};
   }
+  if (auto typeDecl =
+          ASTQuery::findTypeDeclarationByName(entityType, scope, tree);
+      typeDecl && typeDecl->getEntityType() == "platformEntity") {
+    auto outputs = typeDecl->getPropertyValue("outputs");
+    if (outputs && outputs->getNodeType() == AST::List &&
+        !outputs->getChildren().empty()) {
+      return outputs->getChildren();
+    }
+    auto inputs = typeDecl->getPropertyValue("inputs");
+    if (inputs && inputs->getNodeType() == AST::List) {
+      const auto &children = inputs->getChildren();
+      if (children.size() > 1) {
+        return {children.begin() + 1, children.end()};
+      }
+      return children;
+    }
+  }
   std::cerr << __FILE__ << ":" << __LINE__
             << " Could not find type property in:" << decl->toText()
             << std::endl;
@@ -1901,6 +1918,25 @@ std::string CodeAnalysis::getDataTypeForDeclaration(
       }
     }
     return DataTypes::Int;
+  }
+  if (auto typeDecl = ASTQuery::findTypeDeclarationByName(
+          decl->getEntityType(), scope, tree);
+      typeDecl && typeDecl->getEntityType() == "platformEntity") {
+    auto outputs = typeDecl->getPropertyValue("outputs");
+    if (outputs && outputs->getNodeType() == AST::List &&
+        !outputs->getChildren().empty()) {
+      return resolveTypeFromTypeProperty(outputs->getChildren()[0]);
+    }
+    auto inputs = typeDecl->getPropertyValue("inputs");
+    if (inputs && inputs->getNodeType() == AST::List) {
+      const auto &children = inputs->getChildren();
+      if (children.size() > 1) {
+        return resolveTypeFromTypeProperty(children[1]);
+      }
+      if (!children.empty()) {
+        return resolveTypeFromTypeProperty(children[0]);
+      }
+    }
   }
   return {};
 }
