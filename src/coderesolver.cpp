@@ -260,6 +260,7 @@ void CodeResolver::process() {
 
   streamExpander.expandValueRanges();
   astNormalizer.resolveSelfPropertyAccesses();
+  astNormalizer.lowerPreviousAccesses();
   streamExpander.expandIndexedStreams();
   streamExpander.expandParallel();
   streamExpander.resolveStreamSymbols();
@@ -271,6 +272,7 @@ void CodeResolver::process() {
   platformInit.overlayFrameworkDataTypes();
   ASTFunctions::fillDefaultProperties(m_ctx->tree);
   ASTFunctions::processAnoymousDeclarations(m_ctx->tree);
+  astNormalizer.lowerPreviousAccesses();
   streamExpander.expandValueRanges();
 
   if (m_ctx->systemConfig.testing) {

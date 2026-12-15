@@ -89,6 +89,12 @@ public:
   // and peripheral reservation conflicts.
   static std::vector<LangError> findResourceErrors(ASTNode tree);
 
+  // Validates .previous and persistent: on rules:
+  // - neither is allowed on module port entities or reaction/loop locals
+  // - X.previous must appear before any write to X in the same container
+  static std::vector<LangError>
+  findPersistenceAndPreviousErrors(const ASTNode &tree);
+
 private:
   void validate();
 

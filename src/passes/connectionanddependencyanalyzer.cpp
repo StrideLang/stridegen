@@ -172,8 +172,11 @@ void resolvePersistenceRecursive(const ASTNode &streamsList, ScopeStack &scope,
       collectReads(arrNode->index());
       int64_t constIdx = 0;
       bool hasConstIdx = tryEvalConstIndex(arrNode, constIdx);
-      recordArrayRead(findPersistentCandidateDecl(n, scope, tree), hasConstIdx,
-                      constIdx);
+      auto targetDecl = findPersistentCandidateDecl(n, scope, tree);
+      if (targetDecl && n->getCompilerProperty("previous")) {
+        markPersistent(targetDecl);
+      }
+      recordArrayRead(targetDecl, hasConstIdx, constIdx);
     } else if (nt == AST::Function) {
       auto funcNode = std::static_pointer_cast<FunctionNode>(n);
       for (const auto &prop : funcNode->getProperties()) {
@@ -182,7 +185,11 @@ void resolvePersistenceRecursive(const ASTNode &streamsList, ScopeStack &scope,
         }
       }
     } else if (!ASTQuery::getNodeName(n).empty()) {
-      recordRead(findPersistentCandidateDecl(n, scope, tree));
+      auto targetDecl = findPersistentCandidateDecl(n, scope, tree);
+      if (targetDecl && n->getCompilerProperty("previous")) {
+        markPersistent(targetDecl);
+      }
+      recordRead(targetDecl);
     }
   };
 
@@ -1027,7 +1034,30 @@ void ConnectionAndDependencyAnalyzer::analyzePersistence() {
     if (child && (child->getNodeType() == AST::Declaration ||
                   child->getNodeType() == AST::ArrayDeclaration)) {
       auto decl = std::static_pointer_cast<DeclarationNode>(child);
+      auto markIfExplicitPersistent = [](const std::shared_ptr<DeclarationNode> &d) {
+        if (!d) {
+          return;
+        }
+        auto p = d->getPropertyValue("persistent");
+        if (p && p->getNodeType() == AST::Switch &&
+            std::static_pointer_cast<ValueNode>(p)->getSwitchValue()) {
+          d->setCompilerProperty(
+              "persistent",
+              std::make_shared<ValueNode>(true, __FILE__, __LINE__));
+        }
+      };
+      markIfExplicitPersistent(decl);
       auto entitiesList = decl->getPropertyValue("entities");
+      if (entitiesList && decl->getEntityType() != "reaction" &&
+          decl->getEntityType() != "loop") {
+        for (const auto &ent : entitiesList->getChildren()) {
+          if (ent && (ent->getNodeType() == AST::Declaration ||
+                      ent->getNodeType() == AST::ArrayDeclaration)) {
+            markIfExplicitPersistent(
+                std::static_pointer_cast<DeclarationNode>(ent));
+          }
+        }
+      }
       auto streamsList = decl->getPropertyValue("streams");
       if (streamsList) {
         scope.push_back(
@@ -1181,7 +1211,8 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
         if (!decl || depth > 4) {
           return;
         }
-        if (decl->getEntityType() == "platformModule") {
+        if (decl->getEntityType() == "platformModule" ||
+            decl->getEntityType() == "platformEntity") {
           auto pure = decl->getPropertyValue("pure");
           if (pure && pure->getNodeType() == AST::Switch &&
               std::static_pointer_cast<ValueNode>(pure)->getSwitchValue()) {
@@ -1217,6 +1248,16 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
             collectEffects(
                 ASTQuery::findDeclarationForNode(n, moduleScope, m_ctx.tree),
                 depth + 1, effects);
+          } else if (n->getNodeType() == AST::Array ||
+                     n->getNodeType() == AST::Entity) {
+            if (auto entDecl = ASTQuery::findDeclarationForNode(n, moduleScope,
+                                                                m_ctx.tree)) {
+              if (auto typeDecl = ASTQuery::findTypeDeclarationByName(
+                      entDecl->getEntityType(), moduleScope, m_ctx.tree);
+                  typeDecl && typeDecl->getEntityType() == "platformEntity") {
+                collectEffects(typeDecl, depth + 1, effects);
+              }
+            }
           }
           for (const auto &child : n->getChildren()) {
             scan(child);
@@ -1249,12 +1290,50 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
           info.isSubdomainCall = true;
         }
         collectEffects(funcDecl, 0, info.effects);
+        std::set<std::string> outputPortProps;
+        if (funcDecl) {
+          if (auto portsList = funcDecl->getPropertyValue("ports")) {
+            for (const auto &pNode : portsList->getChildren()) {
+              if (!pNode || pNode->getNodeType() != AST::Declaration) {
+                continue;
+              }
+              auto pDecl = std::static_pointer_cast<DeclarationNode>(pNode);
+              if (pDecl->getEntityType() == "propertyOutputPort") {
+                if (auto nm = pDecl->getPropertyValue("name");
+                    nm && nm->getNodeType() == AST::String) {
+                  outputPortProps.insert(
+                      std::static_pointer_cast<ValueNode>(nm)->getStringValue());
+                }
+              }
+            }
+          }
+        }
         for (const auto &prop : funcNode->getProperties()) {
           if (prop && prop->getValue()) {
-            collectEntityNames(prop->getValue(), nodeNames);
+            std::vector<std::string> propNames;
+            collectEntityNames(prop->getValue(), propNames);
+            const bool isOutProp = outputPortProps.count(prop->getName()) > 0;
+            for (const auto &nm : propNames) {
+              if (isOutProp) {
+                info.writes.insert(nm);
+              } else {
+                info.reads.insert(nm);
+              }
+            }
           }
         }
       } else {
+        if (node->getNodeType() == AST::Array ||
+            node->getNodeType() == AST::Entity) {
+          if (auto entDecl =
+                  ASTQuery::findDeclarationForNode(node, scope, m_ctx.tree)) {
+            if (auto typeDecl = ASTQuery::findTypeDeclarationByName(
+                    entDecl->getEntityType(), scope, m_ctx.tree);
+                typeDecl && typeDecl->getEntityType() == "platformEntity") {
+              collectEffects(typeDecl, 0, info.effects);
+            }
+          }
+        }
         collectEntityNames(node, nodeNames);
       }
 

@@ -10,6 +10,8 @@
 
 #include "stride/parser/arraynode.h"
 #include "stride/parser/entitynode.h"
+#include "stride/parser/expressionnode.h"
+#include "stride/parser/functionnode.h"
 #include "stride/parser/listnode.h"
 #include "stride/parser/memberaccessnode.h"
 #include "stride/parser/propertynode.h"
@@ -447,5 +449,207 @@ void AstNormalizer::resolveSelfPropertyAccessesForNode(const ASTNode &node) {
         }
       }
     }
+  }
+}
+
+void AstNormalizer::lowerPreviousAccesses() {
+  if (!m_ctx.tree) {
+    return;
+  }
+
+  std::function<ASTNode(const ASTNode &, ScopeStack &, bool)> lowerNode =
+      [&](const ASTNode &node, ScopeStack &scope, bool isWritePos) -> ASTNode {
+    if (!node) {
+      return node;
+    }
+    const AST::Token nt = node->getNodeType();
+    if (nt == AST::Declaration || nt == AST::ArrayDeclaration) {
+      auto decl = std::static_pointer_cast<DeclarationNode>(node);
+      auto entitiesList = decl->getPropertyValue("entities");
+      bool pushed = false;
+      if (entitiesList && entitiesList->getNodeType() == AST::List) {
+        scope.push_back({decl, entitiesList->getChildren()});
+        pushed = true;
+      }
+      for (const auto &prop : decl->getProperties()) {
+        if (!prop || !prop->getValue()) {
+          continue;
+        }
+        const std::string &propName = prop->getName();
+        // Lower inside stream lists, state-machine hooks, guards, and nested
+        // declarations (states, transitions, entities, etc.)
+        ASTNode val = prop->getValue();
+        ASTNode lowered = lowerNode(val, scope, /*isWritePos=*/false);
+        if (lowered != val) {
+          prop->replaceValue(lowered);
+        }
+      }
+      if (pushed) {
+        scope.pop_back();
+      }
+      return node;
+    }
+
+    if (nt == AST::Stream) {
+      auto stream = std::static_pointer_cast<StreamNode>(node);
+      std::function<void(const std::shared_ptr<StreamNode> &, bool)>
+          lowerStream = [&](const std::shared_ptr<StreamNode> &s,
+                            bool isFirst) {
+            if (!s) {
+              return;
+            }
+            ASTNode left = s->getLeft();
+            if (left) {
+              ASTNode newLeft = lowerNode(left, scope, /*isWritePos=*/!isFirst);
+              if (newLeft != left) {
+                s->setLeft(newLeft);
+              }
+            }
+            ASTNode right = s->getRight();
+            if (right) {
+              if (right->getNodeType() == AST::Stream) {
+                lowerStream(std::static_pointer_cast<StreamNode>(right),
+                            /*isFirst=*/false);
+              } else {
+                ASTNode newRight = lowerNode(right, scope, /*isWritePos=*/true);
+                if (newRight != right) {
+                  s->setRight(newRight);
+                }
+              }
+            }
+          };
+      lowerStream(stream, /*isFirst=*/true);
+      return node;
+    }
+
+    if (nt == AST::List || nt == AST::Range || nt == AST::GeneratorRange) {
+      auto children = node->getChildren();
+      bool changed = false;
+      for (auto &child : children) {
+        ASTNode lowered = lowerNode(child, scope, isWritePos);
+        if (lowered != child) {
+          child = lowered;
+          changed = true;
+        }
+      }
+      if (changed) {
+        node->setChildren(children);
+      }
+      return node;
+    }
+
+    if (nt == AST::Expression) {
+      auto expr = std::static_pointer_cast<ExpressionNode>(node);
+      if (expr->isUnary()) {
+        ASTNode val = expr->getValue();
+        ASTNode lowered = lowerNode(val, scope, /*isWritePos=*/false);
+        if (lowered != val) {
+          expr->replaceValue(lowered);
+        }
+      } else {
+        ASTNode left = expr->getLeft();
+        ASTNode newLeft = lowerNode(left, scope, /*isWritePos=*/false);
+        if (newLeft != left) {
+          expr->replaceLeft(newLeft);
+        }
+        ASTNode right = expr->getRight();
+        ASTNode newRight = lowerNode(right, scope, /*isWritePos=*/false);
+        if (newRight != right) {
+          expr->replaceRight(newRight);
+        }
+      }
+      return node;
+    }
+
+    if (nt == AST::Function) {
+      auto func = std::static_pointer_cast<FunctionNode>(node);
+      for (const auto &prop : func->getProperties()) {
+        if (!prop || !prop->getValue()) {
+          continue;
+        }
+        ASTNode val = prop->getValue();
+        ASTNode lowered = lowerNode(val, scope, /*isWritePos=*/false);
+        if (lowered != val) {
+          prop->replaceValue(lowered);
+        }
+      }
+      return node;
+    }
+
+    if (nt == AST::Array) {
+      auto arr = std::static_pointer_cast<ArrayNode>(node);
+      if (auto idx = arr->index()) {
+        // Array indices are always read, even when the array itself is written
+        lowerNode(idx, scope, /*isWritePos=*/false);
+      }
+      return node;
+    }
+
+    if (nt == AST::MemberAccess) {
+      auto ma = std::static_pointer_cast<MemberAccessNode>(node);
+      if (auto idx = ma->getIndex()) {
+        lowerNode(idx, scope, /*isWritePos=*/false);
+      }
+      if (isWritePos || ma->getPropertyName() != "previous" ||
+          ma->getEntity().empty()) {
+        return node;
+      }
+
+      // Build a temporary EntityNode to resolve the target entity declaration
+      auto lookupNode = std::make_shared<EntityNode>(
+          ma->getEntity(), ma->getFilename().c_str(), ma->getLine(),
+          ma->getColumn());
+      lookupNode->setRootQualified(ma->isRootQualified());
+      lookupNode->setNamespaceList(ma->getNamespaceList());
+      auto decl = ASTQuery::findDeclarationForNode(lookupNode, scope, m_ctx.tree);
+      if (!decl) {
+        return node;
+      }
+      auto typeDecl = ASTQuery::findTypeDeclaration(decl, scope, m_ctx.tree);
+      if (!typeDecl) {
+        return node;
+      }
+      auto validTypes = ASTQuery::getValidTypesForPort(typeDecl, "previous",
+                                                       scope, m_ctx.tree);
+      if (validTypes.empty()) {
+        // Not a stateful type (e.g. constant or trigger); leave as MemberAccess
+        // so ASTValidation::validateTypes reports the schema error.
+        return node;
+      }
+
+      ASTNode replacement;
+      if (auto idx = ma->getIndex()) {
+        replacement = std::make_shared<ArrayNode>(
+            ma->getEntity(), idx, ma->getFilename().c_str(), ma->getLine(),
+            ma->getColumn());
+      } else {
+        replacement = std::make_shared<EntityNode>(
+            ma->getEntity(), ma->getFilename().c_str(), ma->getLine(),
+            ma->getColumn());
+      }
+      ma->copyLocationTo(replacement);
+      replacement->setRootQualified(ma->isRootQualified());
+      replacement->setNamespaceList(ma->getNamespaceList());
+      replacement->setCompilerProperty(
+          "previous", std::make_shared<ValueNode>(true, ma->getFilename().c_str(),
+                                                  ma->getLine(), ma->getColumn()));
+      return replacement;
+    }
+
+    return node;
+  };
+
+  ScopeStack scope;
+  auto children = m_ctx.tree->getChildren();
+  bool changed = false;
+  for (auto &child : children) {
+    ASTNode lowered = lowerNode(child, scope, /*isWritePos=*/false);
+    if (lowered != child) {
+      child = lowered;
+      changed = true;
+    }
+  }
+  if (changed) {
+    m_ctx.tree->setChildren(children);
   }
 }

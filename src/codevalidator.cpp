@@ -1686,6 +1686,350 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
   return errors;
 }
 
+std::vector<LangError>
+CodeValidator::findPersistenceAndPreviousErrors(const ASTNode &tree) {
+  std::vector<LangError> errors;
+  if (!tree) {
+    return errors;
+  }
+
+  auto makeErr = [](LangError::ErrorType type, const ASTNode &node,
+                    std::vector<std::string> tokens) {
+    LangError err;
+    err.type = type;
+    err.severity = LangError::Error;
+    err.errorTokens = std::move(tokens);
+    if (node) {
+      err.filename = node->getFilename();
+      err.lineNumber = node->getLine();
+      err.columnNumber = node->getColumn();
+      err.endLineNumber = node->getEndLine();
+      err.endColumnNumber = node->getEndColumn();
+    } else {
+      err.lineNumber = -1;
+    }
+    return err;
+  };
+
+  auto isExplicitPersistent = [](const std::shared_ptr<DeclarationNode> &decl) {
+    if (!decl) {
+      return false;
+    }
+    auto prop = decl->getPropertyValue("persistent");
+    return prop && prop->getNodeType() == AST::Switch &&
+           std::static_pointer_cast<ValueNode>(prop)->getSwitchValue();
+  };
+
+  // Collect all nodes tagged with compilerProperty("previous") within a node,
+  // stopping at nested Declarations unless descendIntoDecls is true.
+  std::function<void(const ASTNode &, std::vector<ASTNode> &, bool)>
+      collectPrevious = [&](const ASTNode &node, std::vector<ASTNode> &out,
+                            bool descendIntoDecls) {
+        if (!node) {
+          return;
+        }
+        const AST::Token nt = node->getNodeType();
+        if ((nt == AST::Declaration || nt == AST::ArrayDeclaration) &&
+            !descendIntoDecls) {
+          return;
+        }
+        if (node->getCompilerProperty("previous")) {
+          out.push_back(node);
+        }
+        if (nt == AST::Array) {
+          auto arr = std::static_pointer_cast<ArrayNode>(node);
+          collectPrevious(arr->index(), out, descendIntoDecls);
+          return;
+        }
+        if (nt == AST::Function) {
+          auto func = std::static_pointer_cast<FunctionNode>(node);
+          for (const auto &prop : func->getProperties()) {
+            if (prop) {
+              collectPrevious(prop->getValue(), out, descendIntoDecls);
+            }
+          }
+          return;
+        }
+        if (nt == AST::Declaration || nt == AST::ArrayDeclaration) {
+          auto decl = std::static_pointer_cast<DeclarationNode>(node);
+          for (const auto &prop : decl->getProperties()) {
+            if (prop) {
+              collectPrevious(prop->getValue(), out, descendIntoDecls);
+            }
+          }
+          return;
+        }
+        for (const auto &child : node->getChildren()) {
+          collectPrevious(child, out, descendIntoDecls);
+        }
+      };
+
+  // Collect entity names written by a stream (and by any reaction/loop it calls)
+  std::function<void(const ASTNode &, std::set<std::string> &,
+                     const ScopeStack &)>
+      collectWrittenNames = [&](const ASTNode &node,
+                                std::set<std::string> &out,
+                                const ScopeStack &scope) {
+        if (!node) {
+          return;
+        }
+        const AST::Token nt = node->getNodeType();
+        if (nt == AST::List) {
+          for (const auto &c : node->getChildren()) {
+            collectWrittenNames(c, out, scope);
+          }
+        } else if (nt == AST::Array) {
+          const std::string name = ASTQuery::getNodeName(node);
+          if (!name.empty()) {
+            out.insert(name);
+          }
+        } else if (nt == AST::Function) {
+          auto funcDecl = ASTQuery::findDeclarationForNode(node, scope, tree);
+          if (funcDecl && (funcDecl->getEntityType() == "reaction" ||
+                           funcDecl->getEntityType() == "loop")) {
+            if (auto nestedStreams = funcDecl->getPropertyValue("streams")) {
+              ScopeStack innerScope = scope;
+              if (auto ents = funcDecl->getPropertyValue("entities")) {
+                innerScope.push_back({funcDecl, ents->getChildren()});
+              }
+              for (const auto &s : nestedStreams->getChildren()) {
+                if (!s || s->getNodeType() != AST::Stream) {
+                  continue;
+                }
+                StreamNodeIterator it(std::static_pointer_cast<StreamNode>(s));
+                bool first = true;
+                while (auto n = it.next()) {
+                  if (!first) {
+                    collectWrittenNames(n, out, innerScope);
+                  } else if (n->getNodeType() == AST::Function) {
+                    collectWrittenNames(n, out, innerScope);
+                  }
+                  first = false;
+                }
+              }
+            }
+          }
+        } else if (nt != AST::Expression && nt != AST::Declaration &&
+                   nt != AST::ArrayDeclaration) {
+          const std::string name = ASTQuery::getNodeName(node);
+          if (!name.empty()) {
+            out.insert(name);
+          }
+        }
+      };
+
+  // Check PreviousAfterWrite across a list of streams in text order
+  auto checkStreamsOrder = [&](const std::vector<ASTNode> &streams,
+                               const ScopeStack &scope) {
+    std::map<std::string, int> writtenAtLine;
+    for (const auto &stream : streams) {
+      if (!stream || stream->getNodeType() != AST::Stream) {
+        continue;
+      }
+      StreamNodeIterator it(std::static_pointer_cast<StreamNode>(stream));
+      bool isFirst = true;
+      while (auto node = it.next()) {
+        if (isFirst) {
+          std::vector<ASTNode> prevNodes;
+          collectPrevious(node, prevNodes, /*descendIntoDecls=*/false);
+          for (const auto &pn : prevNodes) {
+            const std::string name = ASTQuery::getNodeName(pn);
+            auto found = writtenAtLine.find(name);
+            if (found != writtenAtLine.end()) {
+              errors.push_back(makeErr(LangError::PreviousAfterWrite, pn,
+                                       {name, std::to_string(found->second)}));
+            }
+          }
+          if (node->getNodeType() == AST::Function) {
+            std::set<std::string> w;
+            collectWrittenNames(node, w, scope);
+            for (const auto &name : w) {
+              writtenAtLine.emplace(name, stream->getLine());
+            }
+          }
+        } else {
+          // Mid-stream / target node: function properties and array indices are
+          // reads, so check .previous against writes so far (including earlier
+          // nodes in this same stream), then record writes.
+          if (node->getNodeType() == AST::Function) {
+            std::vector<ASTNode> prevNodes;
+            collectPrevious(node, prevNodes, /*descendIntoDecls=*/false);
+            for (const auto &pn : prevNodes) {
+              const std::string name = ASTQuery::getNodeName(pn);
+              auto found = writtenAtLine.find(name);
+              if (found != writtenAtLine.end()) {
+                errors.push_back(
+                    makeErr(LangError::PreviousAfterWrite, pn,
+                            {name, std::to_string(found->second)}));
+              }
+            }
+          } else if (node->getNodeType() == AST::Array) {
+            auto arr = std::static_pointer_cast<ArrayNode>(node);
+            std::vector<ASTNode> prevNodes;
+            collectPrevious(arr->index(), prevNodes,
+                            /*descendIntoDecls=*/false);
+            for (const auto &pn : prevNodes) {
+              const std::string name = ASTQuery::getNodeName(pn);
+              auto found = writtenAtLine.find(name);
+              if (found != writtenAtLine.end()) {
+                errors.push_back(
+                    makeErr(LangError::PreviousAfterWrite, pn,
+                            {name, std::to_string(found->second)}));
+              }
+            }
+          }
+          std::set<std::string> w;
+          collectWrittenNames(node, w, scope);
+          for (const auto &name : w) {
+            writtenAtLine.emplace(name, stream->getLine());
+          }
+        }
+        isFirst = false;
+      }
+    }
+  };
+
+  // Walk all declarations (modules, domains, reactions, loops, etc.)
+  std::function<void(const ASTNode &, ScopeStack &)> walkDecl =
+      [&](const ASTNode &node, ScopeStack &scope) {
+        if (!node) {
+          return;
+        }
+        const AST::Token nt = node->getNodeType();
+        if (nt != AST::Declaration && nt != AST::ArrayDeclaration) {
+          for (const auto &child : node->getChildren()) {
+            walkDecl(child, scope);
+          }
+          return;
+        }
+
+        auto decl = std::static_pointer_cast<DeclarationNode>(node);
+        const std::string kind = decl->getEntityType();
+        const std::string containerName = decl->getName();
+        auto entitiesList = decl->getPropertyValue("entities");
+
+        // 1. Module port entities: disallow persistent: on and .previous
+        if (kind == "module") {
+          std::set<std::string> portEntities;
+          if (auto portsList = decl->getPropertyValue("ports")) {
+            for (const auto &portNode : portsList->getChildren()) {
+              if (!portNode || portNode->getNodeType() != AST::Declaration) {
+                continue;
+              }
+              auto portDecl =
+                  std::static_pointer_cast<DeclarationNode>(portNode);
+              if (auto portEnt = portDecl->getPropertyValue("entity")) {
+                const std::string entName = ASTQuery::getNodeName(portEnt);
+                if (!entName.empty()) {
+                  portEntities.insert(entName);
+                }
+              }
+            }
+          }
+          if (!portEntities.empty()) {
+            if (entitiesList) {
+              for (const auto &ent : entitiesList->getChildren()) {
+                if (!ent || (ent->getNodeType() != AST::Declaration &&
+                             ent->getNodeType() != AST::ArrayDeclaration)) {
+                  continue;
+                }
+                auto entDecl = std::static_pointer_cast<DeclarationNode>(ent);
+                if (portEntities.count(entDecl->getName()) &&
+                    isExplicitPersistent(entDecl)) {
+                  errors.push_back(makeErr(LangError::PersistentOnPortEntity,
+                                           entDecl,
+                                           {entDecl->getName(), containerName}));
+                }
+              }
+            }
+            if (auto streamsList = decl->getPropertyValue("streams")) {
+              std::vector<ASTNode> prevNodes;
+              collectPrevious(streamsList, prevNodes,
+                              /*descendIntoDecls=*/true);
+              for (const auto &pn : prevNodes) {
+                const std::string name = ASTQuery::getNodeName(pn);
+                if (portEntities.count(name)) {
+                  errors.push_back(makeErr(LangError::PreviousOnPortEntity, pn,
+                                           {name, containerName}));
+                }
+              }
+            }
+          }
+        }
+
+        // 2. Stateless containers (reaction, loop): disallow persistent: on
+        //    and .previous on their local entities
+        if (kind == "reaction" || kind == "loop") {
+          std::set<std::string> localEntities;
+          if (entitiesList) {
+            for (const auto &ent : entitiesList->getChildren()) {
+              if (!ent || (ent->getNodeType() != AST::Declaration &&
+                           ent->getNodeType() != AST::ArrayDeclaration)) {
+                continue;
+              }
+              auto entDecl = std::static_pointer_cast<DeclarationNode>(ent);
+              localEntities.insert(entDecl->getName());
+              if (isExplicitPersistent(entDecl)) {
+                errors.push_back(
+                    makeErr(LangError::PersistentInStatelessContainer, entDecl,
+                            {entDecl->getName(), kind, containerName}));
+              }
+            }
+          }
+          if (!localEntities.empty()) {
+            if (auto streamsList = decl->getPropertyValue("streams")) {
+              std::vector<ASTNode> prevNodes;
+              collectPrevious(streamsList, prevNodes,
+                              /*descendIntoDecls=*/false);
+              for (const auto &pn : prevNodes) {
+                const std::string name = ASTQuery::getNodeName(pn);
+                if (localEntities.count(name)) {
+                  errors.push_back(
+                      makeErr(LangError::PreviousInStatelessContainer, pn,
+                              {name, kind, containerName}));
+                }
+              }
+            }
+          }
+        }
+
+        // Push scope and check stream ordering + recurse into nested decls
+        bool pushed = false;
+        if (entitiesList && entitiesList->getNodeType() == AST::List) {
+          scope.push_back({decl, entitiesList->getChildren()});
+          pushed = true;
+        }
+        if (auto streamsList = decl->getPropertyValue("streams")) {
+          checkStreamsOrder(streamsList->getChildren(), scope);
+        }
+        for (const auto &prop : decl->getProperties()) {
+          if (prop && prop->getValue()) {
+            walkDecl(prop->getValue(), scope);
+          }
+        }
+        if (pushed) {
+          scope.pop_back();
+        }
+      };
+
+  ScopeStack scope;
+  std::vector<ASTNode> rootStreams;
+  for (const auto &child : tree->getChildren()) {
+    if (!child) {
+      continue;
+    }
+    if (child->getNodeType() == AST::Stream) {
+      rootStreams.push_back(child);
+    }
+    walkDecl(child, scope);
+  }
+  if (!rootStreams.empty()) {
+    checkStreamsOrder(rootStreams, scope);
+  }
+
+  return errors;
+}
+
 void CodeValidator::validate() {
   m_errors.clear();
   m_warnings.clear();
@@ -1715,6 +2059,7 @@ void CodeValidator::validate() {
   appendDiagnostics(m_errors,
                     ASTValidation::findInvalidConnectionProperties(m_tree));
   appendDiagnostics(m_errors, findResourceErrors(m_tree));
+  appendDiagnostics(m_errors, findPersistenceAndPreviousErrors(m_tree));
   validateRates(m_tree);
   validateConstraints(m_tree);
 

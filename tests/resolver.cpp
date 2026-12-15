@@ -28,6 +28,7 @@
 
 #include "stride/stridegen/codeanalysis.hpp"
 #include "stride/stridegen/coderesolver.hpp"
+#include "stride/stridegen/codevalidator.hpp"
 #include "stride/stridegen/streamorder.hpp"
 #include "stride/parser/functionnode.h"
 #include "stride/parser/generatorrangenode.h"
@@ -1159,8 +1160,8 @@ signal Count { type: Int default: 0 domain: OrderDom }
 B + X >> C;
 5 >> X;
 2 >> C;
-Count >> D;
-Count + 1 >> Count;
+Count.previous >> D;
+Count.previous + 1 >> Count;
 1 >> Arr[0];
 2 >> Arr[1];
 3 >> F;
@@ -1342,16 +1343,16 @@ signal Step { type: Int default: 0 domain: OrderDom }
 signal Runs { type: Int default: 0 domain: OrderDom }
 signal Val { type: Int default: 0 domain: OrderDom }
 signal Seen { type: Int default: 0 domain: OrderDom }
-reaction Count { streams: [ Runs + 1 >> Runs; ] domain: OrderDom }
+reaction Count { streams: [ Runs.previous + 1 >> Runs; ] domain: OrderDom }
 reaction Look { streams: [ Val >> Seen; ] domain: OrderDom }
 Fire >> Count();
 Go >> Look();
 [Step, 2] >> Equal() >> Fire;
 5 >> Val;
 Fire >> Count();
-Idx * 2 >> Doubled;
-on >> Flags[Idx];
-Idx + 1 >> Idx;
+Idx.previous * 2 >> Doubled;
+on >> Flags[Idx.previous];
+Idx.previous + 1 >> Idx;
 signal Idx { type: Int default: 0 domain: OrderDom }
 signal Doubled { type: Int default: 0 domain: OrderDom }
 switch Flags[4] { domain: OrderDom default: off }
@@ -1757,5 +1758,190 @@ signal Out { default: 0.0 }
     for (const auto &error : resolver.getErrors()) {
       EXPECT_NE(error.severity, LangError::Error) << error.getErrorText();
     }
+  }
+}
+
+
+TEST(Resolver, PreviousTickSyntaxAndWarnings) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  // 1. Bare self-update warns; explicit .previous (scalar and indexed array)
+  //    does not warn and implies persistence.
+  auto fileName = writeCodeToFile(R"(
+_domainDefinition OrderDom { rate: 100 }
+signal BareCount { type: Int default: 0 domain: OrderDom }
+signal ExplicitCount { type: Int default: 0 domain: OrderDom }
+signal Idx { type: Int default: 0 domain: OrderDom }
+signal Arr[4] { type: Int default: 0 domain: OrderDom }
+signal Out { type: Int default: 0 domain: OrderDom }
+
+BareCount + 1 >> BareCount;
+ExplicitCount.previous + 1 >> ExplicitCount;
+Arr.previous[Idx.previous] >> Out;
+ExplicitCount >> Arr[Idx.previous];
+Idx.previous + 1 >> Idx;
+)");
+  auto tree = AST::parseFile(fileName.c_str(), nullptr);
+  ASSERT_NE(tree, nullptr);
+  CodeResolver resolver(tree, strideroot);
+  resolver.process();
+  CodeValidator validator(tree);
+  EXPECT_TRUE(validator.isValid())
+      << (validator.getErrors().empty()
+              ? ""
+              : validator.getErrors().front().getErrorText());
+
+  const auto warnings =
+      warningsOfType(StreamOrder::warnings(tree), LangError::PreviousTickRead);
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_EQ(warnings[0].errorTokens[0], "BareCount");
+  EXPECT_EQ(warnings[0].moveBelowLine, -1);
+
+  auto findDecl = [&](const std::string &name) {
+    return ASTQuery::findDeclarationByName(name, {}, tree);
+  };
+  ASSERT_NE(findDecl("ExplicitCount"), nullptr);
+  EXPECT_NE(findDecl("ExplicitCount")->getCompilerProperty("persistent"),
+            nullptr);
+  ASSERT_NE(findDecl("Arr"), nullptr);
+  EXPECT_NE(findDecl("Arr")->getCompilerProperty("persistent"), nullptr);
+  ASSERT_NE(findDecl("Idx"), nullptr);
+  EXPECT_NE(findDecl("Idx")->getCompilerProperty("persistent"), nullptr);
+}
+
+TEST(Resolver, PersistencePropertyAndValidation) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  auto checkErrors = [&](const std::string &code) {
+    auto fileName = writeCodeToFile(code);
+    auto tree = AST::parseFile(fileName.c_str(), nullptr);
+    CodeResolver resolver(tree, strideroot);
+    resolver.process();
+    CodeValidator validator(tree);
+    return std::make_pair(tree, validator.getErrors());
+  };
+
+  // 1. Valid module using persistent: on (occasional write above read) and
+  //    internal .previous
+  {
+    auto [tree, errors] = checkErrors(R"(
+use Desktop version 1.0
+module HoldAndAccum {
+  ports: [
+    mainInputPort InPort { entity: In }
+    propertyInputPort GatePort { name: "gate" entity: Gate }
+    mainOutputPort OutPort { entity: Out }
+  ]
+  entities: [
+    signal In { type: Int domain: OutPort.domain }
+    switch Gate { default: off domain: OutPort.domain }
+    signal Held { type: Int default: 0 domain: OutPort.domain persistent: on }
+    signal Acc { type: Int default: 0 domain: OutPort.domain }
+    signal Out { type: Int domain: OutPort.domain }
+  ]
+  streams: [
+    Gate >> reaction { In >> Held; };
+    Acc.previous + Held >> Acc >> Out;
+  ]
+}
+signal Src { type: Int default: 3 }
+switch G { default: on }
+signal Dest { type: Int default: 0 }
+Src >> HoldAndAccum(gate: G) >> Dest;
+)");
+    EXPECT_TRUE(errors.empty())
+        << (errors.empty() ? "" : errors.front().getErrorText());
+  }
+
+  // 2. X.previous after a write to X in the same container is rejected
+  {
+    auto [tree, errors] = checkErrors(R"(
+use Desktop version 1.0
+signal X { type: Int default: 0 }
+signal Y { type: Int default: 0 }
+5 >> X;
+X.previous >> Y;
+)");
+    bool found = false;
+    for (const auto &e : errors) {
+      if (e.type == LangError::PreviousAfterWrite) {
+        found = true;
+        EXPECT_EQ(e.errorTokens[0], "X");
+      }
+    }
+    EXPECT_TRUE(found);
+  }
+
+  // 3. Port entities cannot use .previous or persistent: on
+  {
+    auto [tree, errors] = checkErrors(R"(
+use Desktop version 1.0
+module BadPort {
+  ports: [
+    mainInputPort InPort { entity: In }
+    mainOutputPort OutPort { entity: Out }
+  ]
+  entities: [
+    signal In { type: Int domain: OutPort.domain }
+    signal Out { type: Int domain: OutPort.domain persistent: on }
+  ]
+  streams: [
+    In.previous >> Out;
+  ]
+}
+signal A { type: Int default: 1 }
+signal B { type: Int default: 0 }
+A >> BadPort() >> B;
+)");
+    bool sawPrevPort = false;
+    bool sawPersistPort = false;
+    for (const auto &e : errors) {
+      sawPrevPort = sawPrevPort || (e.type == LangError::PreviousOnPortEntity);
+      sawPersistPort =
+          sawPersistPort || (e.type == LangError::PersistentOnPortEntity);
+    }
+    EXPECT_TRUE(sawPrevPort);
+    EXPECT_TRUE(sawPersistPort);
+  }
+
+  // 4. Local entities in a reaction cannot use persistent: on or .previous
+  {
+    auto [tree, errors] = checkErrors(R"(
+use Desktop version 1.0
+switch Go { default: on }
+signal Out { type: Int default: 0 }
+reaction BadReact {
+  entities: [
+    signal LocalA { type: Int default: 0 persistent: on }
+    signal LocalB { type: Int default: 0 }
+  ]
+  streams: [
+    1 >> LocalA;
+    LocalB.previous + LocalA >> LocalB >> Out;
+  ]
+}
+Go >> BadReact();
+)");
+    bool sawPersist = false;
+    bool sawPrev = false;
+    for (const auto &e : errors) {
+      sawPersist =
+          sawPersist || (e.type == LangError::PersistentInStatelessContainer);
+      sawPrev = sawPrev || (e.type == LangError::PreviousInStatelessContainer);
+    }
+    EXPECT_TRUE(sawPersist);
+    EXPECT_TRUE(sawPrev);
+  }
+
+  // 5. Schema rejects .previous on constant/trigger and writes to X.previous
+  {
+    auto [tree, errors] = checkErrors(R"(
+use Desktop version 1.0
+constant K { value: 5 }
+trigger T {}
+signal X { type: Int default: 0 }
+signal Out { type: Int default: 0 }
+K.previous >> Out;
+5 >> X.previous;
+)");
+    EXPECT_GE(errors.size(), 2u);
   }
 }

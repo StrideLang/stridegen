@@ -271,6 +271,8 @@ LangError warningAt(LangError::ErrorType type, const ASTNode &stream,
 // entities declared at the top level count, and a module or reaction call
 // counts with what its own streams read and write.
 struct Effects {
+  std::set<std::string> previousReads;
+  std::set<std::string> bareReads;
   std::set<std::string> reads;
   std::set<std::string> writes;
 };
@@ -409,6 +411,9 @@ private:
   }
 
   static void merge(const Effects &from, Effects &into) {
+    into.previousReads.insert(from.previousReads.begin(),
+                              from.previousReads.end());
+    into.bareReads.insert(from.bareReads.begin(), from.bareReads.end());
     into.reads.insert(from.reads.begin(), from.reads.end());
     into.writes.insert(from.writes.begin(), from.writes.end());
   }
@@ -423,6 +428,11 @@ private:
           std::static_pointer_cast<EntityNode>(node)->getName();
       if (m_globals.count(name)) {
         fx.reads.insert(name);
+        if (node->getCompilerProperty("previous")) {
+          fx.previousReads.insert(name);
+        } else {
+          fx.bareReads.insert(name);
+        }
       }
       return;
     }
@@ -430,6 +440,11 @@ private:
       auto element = std::static_pointer_cast<ArrayNode>(node);
       if (m_globals.count(element->getName())) {
         fx.reads.insert(element->getName());
+        if (node->getCompilerProperty("previous")) {
+          fx.previousReads.insert(element->getName());
+        } else {
+          fx.bareReads.insert(element->getName());
+        }
       }
       readsOf(element->index(), fx);
       return;
@@ -803,8 +818,85 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
     const auto &streams = container.streams;
     std::vector<std::set<std::string>> reads;
     std::vector<std::set<std::string>> writes;
+    std::vector<std::set<std::string>> previousReads;
+    std::vector<std::set<std::string>> bareReads;
     std::vector<std::vector<Target>> targets;
+    auto collectStreamPrevious = [](const ASTNode &stream,
+                                    std::set<std::string> &prevOut,
+                                    std::set<std::string> &bareOut) {
+      std::set<std::string> writtenInStream;
+      std::function<void(const ASTNode &, bool)> walk = [&](const ASTNode &n,
+                                                            bool isWritePos) {
+        if (!n) {
+          return;
+        }
+        const AST::Token nt = n->getNodeType();
+        if (nt == AST::Declaration || nt == AST::ArrayDeclaration) {
+          return;
+        }
+        if (nt == AST::List || nt == AST::Expression || nt == AST::Range ||
+            nt == AST::GeneratorRange) {
+          const bool childWrite = (nt == AST::List) ? isWritePos : false;
+          for (const auto &c : n->getChildren()) {
+            walk(c, childWrite);
+          }
+          return;
+        }
+        if (nt == AST::Function) {
+          auto func = std::static_pointer_cast<FunctionNode>(n);
+          for (const auto &prop : func->getProperties()) {
+            if (prop) {
+              walk(prop->getValue(), false);
+            }
+          }
+          return;
+        }
+        if (nt == AST::Array) {
+          auto arr = std::static_pointer_cast<ArrayNode>(n);
+          walk(arr->index(), false);
+          if (!isWritePos) {
+            const std::string name = ASTQuery::getNodeName(n);
+            if (!name.empty() && !writtenInStream.count(name)) {
+              if (n->getCompilerProperty("previous")) {
+                prevOut.insert(name);
+              } else {
+                bareOut.insert(name);
+              }
+            }
+          } else {
+            const std::string name = ASTQuery::getNodeName(n);
+            if (!name.empty()) { writtenInStream.insert(name); }
+          }
+          return;
+        }
+        if (!isWritePos) {
+          const std::string name = ASTQuery::getNodeName(n);
+          if (!name.empty() && !writtenInStream.count(name)) {
+            if (n->getCompilerProperty("previous")) {
+              prevOut.insert(name);
+            } else {
+              bareOut.insert(name);
+            }
+          }
+        } else {
+          const std::string name = ASTQuery::getNodeName(n);
+          if (!name.empty()) { writtenInStream.insert(name); }
+        }
+      };
+      if (!stream || stream->getNodeType() != AST::Stream) {
+        return;
+      }
+      StreamNodeIterator it(std::static_pointer_cast<StreamNode>(stream));
+      bool isFirst = true;
+      while (auto n = it.next()) {
+        walk(n, !isFirst);
+        isFirst = false;
+      }
+    };
     for (const auto &stream : streams) {
+      previousReads.emplace_back();
+      bareReads.emplace_back();
+      collectStreamPrevious(stream, previousReads.back(), bareReads.back());
       reads.push_back(nameSet(stream->getCompilerProperty("reads")));
       writes.push_back(nameSet(stream->getCompilerProperty("writes")));
       targets.push_back(targetsOf(stream, writes.back()));
@@ -813,6 +905,9 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
       const Effects fx = finder.ofCalls(stream);
       reads.back().insert(fx.reads.begin(), fx.reads.end());
       writes.back().insert(fx.writes.begin(), fx.writes.end());
+      previousReads.back().insert(fx.previousReads.begin(),
+                                  fx.previousReads.end());
+      bareReads.back().insert(fx.bareReads.begin(), fx.bareReads.end());
       // The index of a written element is read, not written
       // (X >> Flags[Index]), though the analyzer lists it with the writes
       for (const auto &index : finder.indexNamesOfTargets(stream)) {
@@ -829,6 +924,18 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
     // a stream whose nodes have several rates
     double domainRate = -1.0;
     const std::string containerType = container.decl->getEntityType();
+    std::set<std::string> loopLocals;
+    if (containerType == "loop") {
+      if (auto ents = container.decl->getPropertyValue("entities")) {
+        for (const auto &ent : ents->getChildren()) {
+          if (ent && (ent->getNodeType() == AST::Declaration ||
+                      ent->getNodeType() == AST::ArrayDeclaration)) {
+            loopLocals.insert(
+                std::static_pointer_cast<DeclarationNode>(ent)->getName());
+          }
+        }
+      }
+    }
     const bool isDomain = containerType == "_domainDefinition" ||
                           containerType == "gameDefinition";
     if (isDomain) {
@@ -892,7 +999,11 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
       };
       std::vector<BelowRead> belowReads;
       for (const auto &name : reads[i]) {
-        if (writes[i].count(name)) {
+        // Explicit X.previous silences the previous-tick warning unless X is
+        // also read without .previous on the same stream. Loop-local entities
+        // advance across intra-tick iterations rather than across ticks.
+        if (!bareReads[i].count(name) ||
+            loopLocals.count(name)) {
           continue;
         }
         // Written above as well, the read sees this tick's earlier value
@@ -903,13 +1014,19 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
         if (writtenAbove) {
           continue;
         }
+        // Self-update without .previous (e.g. Count + 1 >> Count) reads the
+        // previous tick's value and warns unless Count.previous is used.
+        if (writes[i].count(name)) {
+          belowReads.push_back({name, i, triggers.count(name) > 0});
+          continue;
+        }
         for (size_t j = i + 1; j < streams.size(); ++j) {
           if (!writes[j].count(name)) {
             continue;
           }
           // A trigger written below is cleared before this stream runs again
           const bool trigger = triggers.count(name) > 0;
-          if (trigger || !reads[j].count(name)) {
+          if (true) {
             belowReads.push_back({name, j, trigger});
           }
           break;
@@ -932,6 +1049,9 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
         }
         if (!blockerText.empty()) {
           blockerText = (blockers.size() == 1 ? "line " : "lines ") + blockerText;
+        }
+        if (read.writer == i) {
+          blockerText = "self";
         }
         LangError warning =
             read.trigger

@@ -26,6 +26,7 @@ public:
   void declareModuleInternalEntities();
   void resolveConstants();
   void resolveSelfPropertyAccesses();
+  void lowerPreviousAccesses();
 
   static std::shared_ptr<DeclarationNode>
   createSignalDeclaration(const std::string &name, int size,

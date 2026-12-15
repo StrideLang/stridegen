@@ -142,8 +142,14 @@ CodeAnalysis::NodeRole CodeAnalysis::determineNodeRole(
         return NodeRole::Internal;
       }
       auto persistentProp = entityDecl->getCompilerProperty("persistent");
+      auto explicitPersistent = entityDecl->getPropertyValue("persistent");
+      bool isExplicitPersistent =
+          explicitPersistent &&
+          explicitPersistent->getNodeType() == AST::Switch &&
+          std::static_pointer_cast<ValueNode>(explicitPersistent)
+              ->getSwitchValue();
       auto resetProp = entityDecl->getPropertyValue("reset");
-      if (persistentProp ||
+      if (persistentProp || isExplicitPersistent ||
           (resetProp && resetProp->getNodeType() != AST::None) ||
           ASTQuery::isStorageEntity(entityDecl)) {
         return NodeRole::Persistent;
