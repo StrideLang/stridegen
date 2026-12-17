@@ -24,6 +24,7 @@
 #include "stride/parser/ast.h"
 #include "stride/parser/declarationnode.h"
 #include "stride/parser/valuenode.h"
+#include "stride/utils/astfunctions.h"
 #include "stride/utils/astquery.h"
 
 #include <algorithm>
@@ -177,7 +178,7 @@ void ComponentRegistry::scanSearchRoot(const std::string &rootDir,
 
   // Case 2: <rootDir>/<name>/Component.stride or
   // <rootDir>/<name>/<version>/Component.stride
-  for (const auto &entry : std::filesystem::directory_iterator(root, ec)) {
+  for (const auto &entry : ASTFunctions::sortedDirectoryEntries(root)) {
     if (!entry.is_directory(ec)) {
       continue;
     }
@@ -189,7 +190,7 @@ void ComponentRegistry::scanSearchRoot(const std::string &rootDir,
       continue;
     }
     for (const auto &verEntry :
-         std::filesystem::directory_iterator(entry.path(), ec)) {
+         ASTFunctions::sortedDirectoryEntries(entry.path())) {
       if (!verEntry.is_directory(ec)) {
         continue;
       }

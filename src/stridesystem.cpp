@@ -198,7 +198,7 @@ StrideSystem::StrideSystem(std::string strideRoot, std::string systemName,
             continue;
           }
           for (const auto &file :
-               std::filesystem::directory_iterator(testPath, ec)) {
+               ASTFunctions::sortedDirectoryEntries(testPath)) {
             if (ec || !file.is_regular_file(ec) ||
                 file.path().extension() != ".stride") {
               continue;
@@ -282,7 +282,7 @@ StrideSystem::listAvailableSystems(const std::string &strideroot) {
   std::error_code ec;
   if (std::filesystem::exists(dir, ec) &&
       std::filesystem::is_directory(dir, ec)) {
-    for (const auto &dirEntry : std::filesystem::directory_iterator(dir, ec)) {
+    for (const auto &dirEntry : ASTFunctions::sortedDirectoryEntries(dir)) {
       if (!ec && dirEntry.is_directory(ec)) {
         outEntries.push_back(dirEntry.path().generic_string());
       }
@@ -301,7 +301,7 @@ StrideSystem::listAvailableSystems(const std::string &strideroot) {
         continue;
       }
       for (const auto &dirEntry :
-           std::filesystem::directory_iterator(scanDir, ec)) {
+           ASTFunctions::sortedDirectoryEntries(scanDir)) {
         if (!ec && dirEntry.is_directory(ec)) {
           std::string gs = dirEntry.path().generic_string();
           if (std::find(outEntries.begin(), outEntries.end(), gs) ==
@@ -457,7 +457,7 @@ std::vector<std::string> StrideSystem::listAvailableImports() const {
       std::filesystem::path(m_strideRoot) / "library" / "1.0";
   if (std::filesystem::exists(dir, ec) &&
       std::filesystem::is_directory(dir, ec)) {
-    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+    for (const auto &entry : ASTFunctions::sortedDirectoryEntries(dir)) {
       if (!ec && entry.is_directory(ec)) {
         outEntries.push_back(entry.path().generic_string());
       }
@@ -467,7 +467,7 @@ std::vector<std::string> StrideSystem::listAvailableImports() const {
     std::filesystem::path fwDir(fw->buildPlatformLibPath());
     if (std::filesystem::exists(fwDir, ec) &&
         std::filesystem::is_directory(fwDir, ec)) {
-      for (const auto &entry : std::filesystem::directory_iterator(fwDir, ec)) {
+      for (const auto &entry : ASTFunctions::sortedDirectoryEntries(fwDir)) {
         if (ec || !entry.is_directory(ec)) {
           continue;
         }
@@ -679,7 +679,7 @@ StrideSystem::getOptionTrees(const std::string &systemPath) {
   }
   const std::string host = hostPlatformName();
   for (const auto &file :
-       std::filesystem::directory_iterator(optionsDir, ec)) {
+       ASTFunctions::sortedDirectoryEntries(optionsDir)) {
     if (ec || !file.is_regular_file(ec) ||
         file.path().extension() != ".stride") {
       continue;
@@ -821,7 +821,7 @@ StrideSystem::loadImportTree(const std::string &importName,
         if (std::filesystem::exists(fwDir, ec) &&
             std::filesystem::is_directory(fwDir, ec)) {
           for (const auto &entry :
-               std::filesystem::directory_iterator(fwDir, ec)) {
+               ASTFunctions::sortedDirectoryEntries(fwDir)) {
             if (!ec && entry.is_regular_file(ec) &&
                 entry.path().extension() == ".stride") {
               candidateFiles.push_back(entry.path());
