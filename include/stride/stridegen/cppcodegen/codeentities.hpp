@@ -151,8 +151,6 @@ public:
 
   std::vector<FunctionCall> moduleCalls;
 
-  std::map<std::shared_ptr<MemberAccessNode>, std::string> portPropertiesMap;
-
   void append(const DomainCode &newCode) { merge(newCode, false); }
   void prepend(const DomainCode &newCode) { merge(newCode, true); }
 
@@ -206,23 +204,6 @@ private:
         globalReferences.insert(atFront ? globalReferences.begin()
                                         : globalReferences.end(),
                                 newReference);
-      }
-    }
-
-    for (const auto &newEntry : other.portPropertiesMap) {
-      if (!newEntry.first) {
-        continue;
-      }
-      bool registered = std::any_of(
-          portPropertiesMap.begin(), portPropertiesMap.end(),
-          [&](const auto &entry) {
-            return entry.first &&
-                   entry.first->getEntity() == newEntry.first->getEntity() &&
-                   entry.first->getPropertyName() ==
-                       newEntry.first->getPropertyName();
-          });
-      if (!registered) {
-        portPropertiesMap[newEntry.first] = newEntry.second;
       }
     }
 
