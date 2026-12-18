@@ -1137,6 +1137,66 @@ Generators::Oscillator(frequency: Freq) >> Out;
   EXPECT_DOUBLE_EQ(CodeAnalysis::getNodeRate(freq, {}, program.tree), 100.0);
 }
 
+// A reaction's declaration takes no domain from one of its calls: each call
+// takes its own. A reaction's declared domain is the domain of all its calls,
+// so one taken from a call made inside a loop (the domain of the loop's port,
+// once the engine compiles a game) put the calls made in other domains in no
+// domain's code: boardgame's Reader.ReactionCalledByAMoveAndALoop.
+TEST(CodeValidator, ReactionTakesNoDomainFromOneOfItsCalls) {
+  ValidatedProgram program(R"(
+signal Counter { type: Int domain: RootDomain default: 0 }
+switch Trigger { domain: RootDomain default: on }
+
+reaction Count {
+    streams: [
+        Counter + 1 >> Counter;
+    ]
+}
+
+
+loop Produce {
+    ports: [
+        mainInputPort RollPort { entity: Roll }
+    ]
+    entities: [
+        signal Roll { type: Int }
+        switch Give {}
+        switch Done { default: off }
+    ]
+    terminateWhen: Done
+    streams: [
+        [Roll, 0] >> Greater() >> Give;
+        Give >> Count();
+        on >> Done;
+    ]
+}
+Trigger >> Count();
+)",
+                           "temp_validator_reaction_call_domains.stride");
+  ASSERT_NE(program.tree, nullptr);
+  auto count = ASTQuery::findDeclarationByName("Count", {}, program.tree);
+  ASSERT_NE(count, nullptr);
+  auto countDomain = count->getDomain();
+  EXPECT_TRUE(!countDomain || countDomain->getNodeType() == AST::None)
+      << "Count took the domain "
+      << ASTQuery::getDomainIdentifier(countDomain, {}, program.tree);
+
+  std::shared_ptr<FunctionNode> call;
+  for (const auto &node : program.tree->getChildren()) {
+    if (node && node->getNodeType() == AST::Stream) {
+      auto right = std::static_pointer_cast<StreamNode>(node)->getRight();
+      if (right && right->getNodeType() == AST::Function &&
+          std::static_pointer_cast<FunctionNode>(right)->getName() ==
+              "Count") {
+        call = std::static_pointer_cast<FunctionNode>(right);
+      }
+    }
+  }
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(CodeAnalysis::getNodeDomainName(call, {}, program.tree),
+            "RootDomain");
+}
+
 // A module's array may be sized by a constant the module declares
 TEST(CodeValidator, ModuleArraySizedByItsOwnConstant) {
   ValidatedProgram program(R"(

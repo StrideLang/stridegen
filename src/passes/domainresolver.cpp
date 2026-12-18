@@ -531,7 +531,13 @@ void DomainResolver::resolveDomainsForStream(std::shared_ptr<StreamNode> stream,
       if (decl && (decl->getEntityType() == "module" ||
                    decl->getEntityType() == "reaction" ||
                    decl->getEntityType() == "loop")) {
-        domainNode = processDomainsForNode(decl, scopeStack, domainStack);
+        // The declaration is shared by every call: on the stream's domain
+        // stack it would take this caller's domain, and a reaction's domain
+        // is that of all its calls, so the calls made in other domains would
+        // be generated in no domain's code. The call itself (left) is on the
+        // stack and takes the domain.
+        std::vector<ASTNode> declarationStack;
+        domainNode = processDomainsForNode(decl, scopeStack, declarationStack);
         auto internalStreams = decl->getPropertyValue("streams");
         auto internalEntities = decl->getPropertyValue("entities");
         if (internalStreams && internalEntities) {
