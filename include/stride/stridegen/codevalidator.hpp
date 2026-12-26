@@ -83,6 +83,13 @@ public:
   // type (a String passed as a Real overflows its slot).
   static std::vector<LangError> findUndeclaredPortEntities(const ASTNode &tree);
 
+  // A loop with no iterator or sequence that never writes its terminateWhen
+  // switch (one of its own entities, not a port's) can only stop at
+  // maxIterations. Each is a TerminateWhenNeverWritten error. A loop that
+  // only its terminateWhen ends, and that does not write maxIterations, gets
+  // a LoopReliesOnIterationCap warning, once per declaration.
+  static std::vector<LangError> findUnwrittenTerminateWhen(const ASTNode &tree);
+
   // Resource dependency and conflict validation: checks that operations in each
   // active domain have their required resources (and transitive dependsOn)
   // satisfied by the domain, and enforces exclusive resources, maxInstances,

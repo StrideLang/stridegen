@@ -1370,6 +1370,112 @@ In >> Report(message: "hello");
   EXPECT_TRUE(reported) << program.allErrors();
 }
 
+// A loop that no iterator or sequence bounds must write its terminateWhen
+// switch, or only maxIterations stops it. A switch the loop takes from a
+// port, or a loop a sequence ends, is left alone. A loop only its switch ends
+// is warned about, unless it writes maxIterations.
+TEST(CodeValidator, LoopMustWriteItsTerminateWhen) {
+  ValidatedProgram program(R"(
+loop Stuck {
+    ports: [ mainOutputPort OutputPort { entity: Output } ]
+    entities: [
+        signal Output { default: 0 type: Int }
+        switch Done { default: off }
+    ]
+    terminateWhen: Done
+    streams: [
+        Output + 1 >> Output;
+    ]
+}
+
+loop Counts {
+    ports: [ mainOutputPort OutputPort { entity: Output } ]
+    entities: [
+        signal Output { default: 0 type: Int }
+        switch Done { default: off }
+    ]
+    terminateWhen: Done
+    streams: [
+        Output + 1 >> Output;
+        [Output, 3] >> GreaterOrEqual() >> Done;
+    ]
+}
+
+loop Sequenced {
+    ports: [ mainOutputPort OutputPort { entity: Output } ]
+    entities: [
+        signal Output { default: 0 type: Int }
+        switch Done { default: off }
+        sequence Seq { from: 0 limit: 3 step: 1 }
+    ]
+    terminateWhen: Done
+    streams: [
+        Output + Seq >> Output;
+    ]
+}
+
+loop Told {
+    ports: [
+        propertyInputPort StopPort { name: "stop" entity: Stop }
+        mainOutputPort OutputPort { entity: Output }
+    ]
+    entities: [
+        switch Stop { default: off }
+        signal Output { default: 0 type: Int }
+    ]
+    terminateWhen: Stop
+    streams: [
+        Output + 1 >> Output;
+    ]
+}
+
+loop CountsCapped {
+    ports: [ mainOutputPort OutputPort { entity: Output } ]
+    entities: [
+        signal Output { default: 0 type: Int }
+        switch Done { default: off }
+    ]
+    terminateWhen: Done
+    maxIterations: 8
+    streams: [
+        Output + 1 >> Output;
+        [Output, 3] >> GreaterOrEqual() >> Done;
+    ]
+}
+
+signal E { type: Int default: 0 domain: RootDomain }
+signal A { type: Int default: 0 domain: RootDomain }
+signal B { type: Int default: 0 domain: RootDomain }
+signal C { type: Int default: 0 domain: RootDomain }
+signal D { type: Int default: 0 domain: RootDomain }
+Stuck() >> A;
+Counts() >> B;
+Sequenced() >> C;
+Told(stop: on) >> D;
+CountsCapped() >> E;
+)",
+                           "temp_validator_terminate_when.stride");
+  ASSERT_NE(program.tree, nullptr);
+  auto errors = program.errorsOfType(LangError::TerminateWhenNeverWritten);
+  ASSERT_EQ(errors.size(), 1u) << program.allErrors();
+  ASSERT_EQ(errors[0].errorTokens.size(), 2u);
+  EXPECT_EQ(errors[0].errorTokens[0], "Done");
+  EXPECT_EQ(errors[0].errorTokens[1], "Stuck");
+
+  // A loop only its switch ends gets a warning, once, unless it writes
+  // maxIterations; Stuck already has the error
+  std::vector<std::string> warned;
+  for (const auto &warning : program.validator->getWarnings()) {
+    if (warning.type == LangError::LoopReliesOnIterationCap) {
+      ASSERT_EQ(warning.errorTokens.size(), 3u);
+      EXPECT_EQ(warning.errorTokens[2], "65536");
+      warned.push_back(warning.errorTokens[0]);
+    }
+  }
+  std::sort(warned.begin(), warned.end());
+  EXPECT_EQ(warned, (std::vector<std::string>{"Counts", "Told"}));
+}
+
 // What a state's streams leave without a rate gets the rate of the domain
 // that ticks its state machine
 TEST(CodeValidator, StateStreamsTakeTheRateOfTheTickingDomain) {

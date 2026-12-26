@@ -834,6 +834,155 @@ CodeValidator::findUndeclaredPortEntities(const ASTNode &tree) {
   return errors;
 }
 
+namespace {
+// The names a stream may write: every entity right of a >>, including those
+// in the property lists of the calls there (more than it writes, which only
+// makes the check below quieter)
+void collectWrittenNames(const ASTNode &node, bool rightOfStream,
+                         std::set<std::string> &names) {
+  if (!node) {
+    return;
+  }
+  if (node->getNodeType() == AST::Stream) {
+    auto stream = std::static_pointer_cast<StreamNode>(node);
+    collectWrittenNames(stream->getLeft(), rightOfStream, names);
+    collectWrittenNames(stream->getRight(), true, names);
+    return;
+  }
+  if (node->getNodeType() == AST::Declaration ||
+      node->getNodeType() == AST::ArrayDeclaration) {
+    for (const auto &property :
+         std::static_pointer_cast<DeclarationNode>(node)->getProperties()) {
+      if (property && property->getName() != "ports") {
+        collectWrittenNames(property->getValue(), false, names);
+      }
+    }
+    return;
+  }
+  if (rightOfStream &&
+      (node->getNodeType() == AST::Entity || node->getNodeType() == AST::Array)) {
+    names.insert(ASTQuery::getNodeName(node));
+  }
+  if (node->getNodeType() == AST::Function) {
+    for (const auto &property :
+         std::static_pointer_cast<FunctionNode>(node)->getProperties()) {
+      if (property) {
+        collectWrittenNames(property->getValue(), rightOfStream, names);
+      }
+    }
+  }
+  for (const auto &child : node->getChildren()) {
+    collectWrittenNames(child, rightOfStream, names);
+  }
+}
+
+void collectUnwrittenTerminateWhen(const ASTNode &node,
+                                   std::vector<LangError> &errors) {
+  if (!node || (node->getNodeType() != AST::Declaration &&
+                node->getNodeType() != AST::ArrayDeclaration)) {
+    return;
+  }
+  auto decl = std::static_pointer_cast<DeclarationNode>(node);
+  auto entities = decl->getPropertyValue("entities");
+  auto terminateWhen = decl->getPropertyValue("terminateWhen");
+  if (decl->getEntityType() == "loop" && terminateWhen &&
+      terminateWhen->getNodeType() == AST::Entity && entities &&
+      entities->getNodeType() == AST::List) {
+    const std::string switchName = ASTQuery::getNodeName(terminateWhen);
+    // A port entity comes from the caller, and an iterator or a sequence
+    // ends the loop by itself, if a stream reads it: the compiler leaves out
+    // entities no stream uses
+    std::set<std::string> streamNames;
+    collectWrittenNames(decl->getPropertyValue("streams"), true, streamNames);
+    bool declaredHere = false;
+    bool boundedOtherwise = false;
+    for (const auto &member : entities->getChildren()) {
+      if (!member || (member->getNodeType() != AST::Declaration &&
+                      member->getNodeType() != AST::ArrayDeclaration)) {
+        continue;
+      }
+      auto memberDecl = std::static_pointer_cast<DeclarationNode>(member);
+      if (memberDecl->getName() == switchName) {
+        declaredHere = true;
+      }
+      if ((memberDecl->getEntityType() == "iterator" ||
+           memberDecl->getEntityType() == "sequence") &&
+          streamNames.count(memberDecl->getName())) {
+        boundedOtherwise = true;
+      }
+    }
+    if (auto ports = decl->getPropertyValue("ports")) {
+      for (const auto &port : ports->getChildren()) {
+        if (port && port->getNodeType() == AST::Declaration) {
+          auto entity = std::static_pointer_cast<DeclarationNode>(port)
+                            ->getPropertyValue("entity");
+          if (entity && ASTQuery::getNodeName(entity) == switchName) {
+            declaredHere = false;
+          }
+        }
+      }
+    }
+    bool neverWritten = false;
+    if (declaredHere && !boundedOtherwise) {
+      std::set<std::string> written;
+      collectWrittenNames(decl, false, written);
+      if (!written.count(switchName)) {
+        neverWritten = true;
+        LangError error;
+        error.type = LangError::TerminateWhenNeverWritten;
+        (terminateWhen->getLine() > 0 ? terminateWhen : node)
+            ->copyLocationTo(error);
+        error.errorTokens = {switchName, decl->getName()};
+        errors.push_back(error);
+      }
+    }
+    // Only the switch ends it, so the compiler caps it (FunctionAST::codegen).
+    // Writing maxIterations says the cap is meant, and silences this.
+    if (!boundedOtherwise && !neverWritten) {
+      bool capWritten = false;
+      std::string cap = "65536";
+      for (const auto &property : decl->getProperties()) {
+        if (property && property->getName() == "maxIterations") {
+          capWritten = !property->getCompilerProperty("defaultFilled");
+          auto value = property->getValue();
+          if (value && value->getNodeType() == AST::Int) {
+            cap = std::to_string(
+                std::static_pointer_cast<ValueNode>(value)->getIntValue());
+          }
+          break;
+        }
+      }
+      if (!capWritten) {
+        LangError warning;
+        warning.type = LangError::LoopReliesOnIterationCap;
+        warning.severity = LangError::Warning;
+        node->copyLocationTo(warning);
+        warning.errorTokens = {decl->getName(), switchName, cap};
+        errors.push_back(warning);
+      }
+    }
+  }
+  // Callables declared inside it
+  if (entities && entities->getNodeType() == AST::List) {
+    for (const auto &member : entities->getChildren()) {
+      collectUnwrittenTerminateWhen(member, errors);
+    }
+  }
+}
+} // namespace
+
+std::vector<LangError>
+CodeValidator::findUnwrittenTerminateWhen(const ASTNode &tree) {
+  std::vector<LangError> errors;
+  if (!tree) {
+    return errors;
+  }
+  for (const auto &child : tree->getChildren()) {
+    collectUnwrittenTerminateWhen(child, errors);
+  }
+  return errors;
+}
+
 std::vector<LangError> CodeValidator::findDefaultsNotReady(const ASTNode &tree) {
   std::vector<LangError> errors;
   if (!tree) {
@@ -2055,6 +2204,7 @@ void CodeValidator::validate() {
   appendDiagnostics(m_errors, findInvalidCrossDomainAccess(m_tree));
   appendDiagnostics(m_errors, findDefaultsNotReady(m_tree));
   appendDiagnostics(m_errors, findUndeclaredPortEntities(m_tree));
+  appendDiagnostics(m_errors, findUnwrittenTerminateWhen(m_tree));
   validateLoopIteratorTripCounts(m_tree, m_errors);
   appendDiagnostics(m_errors,
                     ASTValidation::findInvalidConnectionProperties(m_tree));
