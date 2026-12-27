@@ -353,6 +353,9 @@ resolveConnectionEntityInternal(const ASTNode &node,
   return nullptr;
 }
 
+// Keyed by the scopes' serial numbers, not their addresses: an address can be
+// reused by a new scope after the old one is freed, and the type cached for
+// the old scope would then be taken for the new one.
 std::string buildTypeCacheKey(const ScopeStack &scopeStack) {
   if (scopeStack.empty()) {
     return "_cacheResolvedOutDataType";
@@ -360,7 +363,7 @@ std::string buildTypeCacheKey(const ScopeStack &scopeStack) {
   std::ostringstream oss;
   oss << "_cacheResolvedOutDataType";
   for (const auto &s : scopeStack) {
-    oss << "_" << std::hex << reinterpret_cast<uintptr_t>(s.first.get());
+    oss << "_" << (s.first ? s.first->serial() : 0);
   }
   return oss.str();
 }
