@@ -112,14 +112,14 @@ bool hasClockTree(const ResolvedHardware &hw);
 // whose ratings (clockRating { level: }) hold for every node, and fails,
 // naming the node that rules out each level, when none does.
 //
-// When the hardware gives clockRequests (clockRequest { node: Hclk
-// frequency: max }, clockRequest { node: PllQ frequency: 48000000
+// When the hardware gives clockRequests (clockRequest { node: Hclk frequency:
+// ClockTree::FastestFrequency }, clockRequest { node: PllQ frequency: 48000000
 // tolerance: 2500 }), the settings are first chosen to meet them. The
-// clockSettings of the layer that gives the requests, and of the layers
-// above it, stay as they are; those of the layers below (the device's and
-// board's defaults) are free. The console's clockNeeds count as requests
-// too. Of the settings the evaluator accepts, the best misses the requests
-// least, then runs each max request fastest, then has the highest PLL
+// clockSettings of the layer that gives the requests, and of the layers above
+// it, stay as they are; those of the layers below (the device's and board's
+// defaults) are free. The console's clockNeeds count as requests too. Of the
+// settings the evaluator accepts, the best misses the requests least, then runs
+// each FastestFrequency request fastest, then has the highest PLL
 // phase-detector input (the least jitter), then the lowest power level, then
 // changes the fewest settings. Nodes nothing needs are turned off when they
 // have an enableBit. It fails when no settings meet the requests, naming the

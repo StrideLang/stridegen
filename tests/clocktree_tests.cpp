@@ -1651,9 +1651,9 @@ TEST(ClockTree, SolverMeetsRequests) {
     rigs.add(name, "SolverChip",
              "clockRequests: [" + requests + "]\n" + more);
   };
-  rig("Fastest", "clockRequest { node: Core frequency: max }");
+  rig("Fastest", "clockRequest { node: Core frequency: ClockTree::FastestFrequency }");
   rig("Quarter", "clockRequest { node: Core frequency: 24000000 }");
-  rig("Fixed", "clockRequest { node: Core frequency: max }",
+  rig("Fixed", "clockRequest { node: Core frequency: ClockTree::FastestFrequency }",
       "clockSettings: [clockSetting Pll { refDivider: 2 }]");
   rig("Unmeetable", "clockRequest { node: Core frequency: 23000000 }");
   rig("Accurate",
@@ -1663,7 +1663,7 @@ TEST(ClockTree, SolverMeetsRequests) {
       "clockRequest { node: Core frequency: 24000000 tolerance: 10000 }",
       "clockTree: [crystalInput Xt { frequency: 12000000 }]\n"
       "clockSettings: [clockSetting PllIn { select: Rc }]");
-  rig("Nowhere", "clockRequest { node: Vreg frequency: max }");
+  rig("Nowhere", "clockRequest { node: Vreg frequency: ClockTree::FastestFrequency }");
   rig("NoFrequency", "clockRequest { node: Core }");
   HardwareResolver resolver(ASTFunctions::getDefaultStrideRoot());
   resolver.addSearchDirectory(rigs.path());
@@ -1748,7 +1748,8 @@ TEST(ClockTree, SolverMeetsRequests) {
       << nowhere.error;
   auto noFrequency = evaluate(resolver, "NoFrequency");
   EXPECT_NE(noFrequency.error.find("clockRequest Core needs frequency: <Hz>, "
-                                   "or frequency: max"),
+                                   "or frequency: "
+                                   "ClockTree::FastestFrequency"),
             std::string::npos)
       << noFrequency.error;
 
@@ -1770,7 +1771,7 @@ TEST(ClockTree, SolverF4UsbAndFullSpeed) {
   Rigs rigs;
   const std::string requests =
       "clockRequests: [\n"
-      "    clockRequest { node: Hclk frequency: max },\n"
+      "    clockRequest { node: Hclk frequency: ClockTree::FastestFrequency },\n"
       "    clockRequest { node: PllQ frequency: 48000000 tolerance: 2500 }\n"
       "]\n";
   rigs.add("F4Usb", "STM32F4Discovery", requests);

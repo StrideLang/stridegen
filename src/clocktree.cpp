@@ -20,7 +20,6 @@
 */
 
 #include "stride/stridegen/clocktree.hpp"
-#include "stride/parser/keywordnode.h"
 #include "stride/parser/propertynode.h"
 #include "stride/parser/valuenode.h"
 #include "stride/utils/astquery.h"
@@ -2452,7 +2451,8 @@ private:
       auto decl = asDeclaration(item);
       if (!decl || decl->getEntityType() != "clockRequest") {
         return fail("clockRequests holds something that is not a "
-                    "clockRequest: clockRequest { node: Hclk frequency: max }");
+                    "clockRequest: clockRequest { node: Hclk frequency: "
+                    "ClockTree::FastestFrequency }");
       }
       const std::string name =
           ASTQuery::valueText(decl->getPropertyValue("node"));
@@ -2479,13 +2479,15 @@ private:
         r.frequency = *hz;
         r.tolerance = tolerance.value_or(0);
         r.countAccuracy = r.tolerance > 0;
-      } else if (frequency && frequency->getNodeType() == AST::Keyword &&
-                 std::static_pointer_cast<KeywordNode>(frequency)->keyword() ==
-                     "max") {
+      } else if (frequency && frequency->getNodeType() == AST::Entity &&
+                 ASTQuery::getQualifiedName(frequency) ==
+                     "ClockTree::FastestFrequency") {
         r.kind = Request::Kind::Max;
       } else {
-        return fail(r.what + " needs frequency: <Hz>, or frequency: max for "
-                             "as fast as its limits allow");
+        return fail(r.what +
+                    " needs frequency: <Hz>, or frequency: "
+                    "ClockTree::FastestFrequency for as fast as its limits "
+                    "allow");
       }
       m_requests.push_back(r);
     }
