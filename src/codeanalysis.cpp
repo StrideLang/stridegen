@@ -36,8 +36,11 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 
 using namespace strd;
 
@@ -353,7 +356,40 @@ resolveConnectionEntityInternal(const ASTNode &node,
   return nullptr;
 }
 
-// Keyed by the scopes' serial numbers, not their addresses: an address can be
+// A number for a scope node that no other node is given, not even one made
+// later at the same address. Each address remembers the node it was given to
+// by a weak pointer: once that node is freed the pointer has expired, so a
+// new node there gets a new number.
+uint64_t scopeIdentity(const ASTNode &scope) {
+  if (!scope) {
+    return 0;
+  }
+  struct Entry {
+    std::weak_ptr<AST> node;
+    uint64_t id;
+  };
+  static std::mutex mutex;
+  static std::unordered_map<const AST *, Entry> ids;
+  static uint64_t nextId = 1;
+  static size_t sweepAt = 1024;
+
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = ids.find(scope.get());
+  if (it != ids.end() && !it->second.node.expired()) {
+    return it->second.id;
+  }
+  if (ids.size() >= sweepAt) {
+    for (auto entry = ids.begin(); entry != ids.end();) {
+      entry = entry->second.node.expired() ? ids.erase(entry) : ++entry;
+    }
+    sweepAt = std::max<size_t>(1024, ids.size() * 2);
+  }
+  const uint64_t id = nextId++;
+  ids[scope.get()] = Entry{scope, id};
+  return id;
+}
+
+// Keyed by the scopes' identities, not their addresses: an address can be
 // reused by a new scope after the old one is freed, and the type cached for
 // the old scope would then be taken for the new one.
 std::string buildTypeCacheKey(const ScopeStack &scopeStack) {
@@ -363,7 +399,7 @@ std::string buildTypeCacheKey(const ScopeStack &scopeStack) {
   std::ostringstream oss;
   oss << "_cacheResolvedOutDataType";
   for (const auto &s : scopeStack) {
-    oss << "_" << (s.first ? s.first->serial() : 0);
+    oss << "_" << scopeIdentity(s.first);
   }
   return oss.str();
 }
