@@ -245,20 +245,19 @@ TEST(CodeValidator, InvalidBundleAccess) {
   resolver.process();
 
   CodeValidator validator(tree);
-  // TODO implement validation of statically sized bundles
-  // EXPECT_FALSE(validator.isValid());
+  EXPECT_FALSE(validator.isValid());
 
-  // auto errors = validator.getErrors();
-  // EXPECT_GT(errors.size(), 0);
+  auto errors = validator.getErrors();
+  EXPECT_GT(errors.size(), 0u);
 
-  // bool foundIndexError = false;
-  // for (const auto &err : errors) {
-  //   if (err.type == LangError::ArrayIndexOutOfBounds) {
-  //     foundIndexError = true;
-  //     break;
-  //   }
-  // }
-  // EXPECT_TRUE(foundIndexError);
+  bool foundIndexError = false;
+  for (const auto &err : errors) {
+    if (err.type == LangError::ArrayIndexOutOfBounds) {
+      foundIndexError = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(foundIndexError);
 }
 
 TEST(CodeValidator, BenchmarkValidation) {
@@ -1720,5 +1719,175 @@ Pressed >> DigitalIO::DigitalOut(pin: Led);
   auto vecProp = domDecl->getCompilerProperty("isrVector");
   ASSERT_NE(vecProp, nullptr);
   EXPECT_EQ(ASTQuery::valueText(vecProp), "IO_IRQ_BANK0");
+}
+
+namespace {
+std::vector<LangError> validateStrideSnippet(const std::string &code,
+                                             const std::string &tempName) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  {
+    std::ofstream out(tempName);
+    out << code;
+  }
+  ASTNode tree = AST::parseFile(tempName.c_str());
+  std::remove(tempName.c_str());
+  if (!tree) {
+    return {};
+  }
+  ASTFunctions::preprocess(tree);
+  CodeResolver resolver(tree, strideroot);
+  resolver.process();
+  CodeValidator validator(tree);
+  return validator.getErrors();
+}
+
+bool hasBoundsError(const std::vector<LangError> &errors) {
+  for (const auto &err : errors) {
+    if (err.type == LangError::ArrayIndexOutOfBounds) {
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
+TEST(CodeValidator, ArrayBoundsValidConstantAndNegativeReadSentinel) {
+  const std::string code = R"(
+use Desktop version 1.0
+
+signal Arr[4] { default: [10, 20, 30, 40] type: Int }
+switch Flags[4] { default: [on, on, off, on] }
+signal OutA { type: Int }
+signal OutB { type: Int }
+signal OutNeg { type: Int }
+switch OutFlag { default: off }
+signal SliceOut[2] { type: Int }
+
+Arr[0] >> OutA;
+Arr[3] >> OutB;
+Arr[-1] >> OutNeg;
+Flags[-1] >> OutFlag;
+Arr[1:2] >> SliceOut[0:1];
+)";
+  auto errors = validateStrideSnippet(code, "temp_validator_bounds_valid.stride");
+  EXPECT_FALSE(hasBoundsError(errors));
+}
+
+TEST(CodeValidator, ArrayBoundsRejectsOutOfBoundsPositiveReadAndWrite) {
+  const std::string readOob = R"(
+use Desktop version 1.0
+
+signal Arr[4] { default: [10, 20, 30, 40] type: Int }
+signal Out { type: Int }
+
+Arr[4] >> Out;
+)";
+  EXPECT_TRUE(hasBoundsError(
+      validateStrideSnippet(readOob, "temp_validator_bounds_read_oob.stride")));
+
+  const std::string writeOob = R"(
+use Desktop version 1.0
+
+signal Arr[4] { default: [10, 20, 30, 40] type: Int }
+
+99 >> Arr[9];
+)";
+  EXPECT_TRUE(hasBoundsError(
+      validateStrideSnippet(writeOob, "temp_validator_bounds_write_oob.stride")));
+}
+
+TEST(CodeValidator, ArrayBoundsRejectsNegativeConstantWrite) {
+  const std::string negWrite = R"(
+use Desktop version 1.0
+
+signal Arr[4] { default: [10, 20, 30, 40] type: Int }
+
+99 >> Arr[-1];
+)";
+  EXPECT_TRUE(hasBoundsError(
+      validateStrideSnippet(negWrite, "temp_validator_bounds_neg_write.stride")));
+}
+
+TEST(CodeValidator, ArrayBoundsRejectsInvalidSlices) {
+  const std::string endOob = R"(
+use Desktop version 1.0
+
+signal Arr[4] { default: [10, 20, 30, 40] type: Int }
+signal Out[5] { type: Int }
+
+Arr[0:4] >> Out[0:4];
+)";
+  EXPECT_TRUE(hasBoundsError(
+      validateStrideSnippet(endOob, "temp_validator_bounds_slice_oob.stride")));
+
+  const std::string negStart = R"(
+use Desktop version 1.0
+
+signal Arr[4] { default: [10, 20, 30, 40] type: Int }
+signal Out[3] { type: Int }
+
+Arr[-1:1] >> Out[0:2];
+)";
+  EXPECT_TRUE(hasBoundsError(validateStrideSnippet(
+      negStart, "temp_validator_bounds_slice_neg.stride")));
+
+  const std::string inverted = R"(
+use Desktop version 1.0
+
+signal Arr[4] { default: [10, 20, 30, 40] type: Int }
+signal Out[2] { type: Int }
+
+Arr[3:1] >> Out[0:1];
+)";
+  EXPECT_TRUE(hasBoundsError(validateStrideSnippet(
+      inverted, "temp_validator_bounds_slice_inv.stride")));
+}
+
+TEST(CodeValidator, ArrayBoundsChecksModuleScopedConstantSize) {
+  const std::string modOob = R"(
+use Desktop version 1.0
+
+module BadMod {
+    entities: [
+        constant N { value: 3 }
+        signal Buf[N] { type: Int }
+    ]
+    streams: [
+        Buf[3] >> Buf[0];
+    ]
+}
+)";
+  EXPECT_TRUE(hasBoundsError(
+      validateStrideSnippet(modOob, "temp_validator_bounds_mod.stride")));
+}
+
+// An index in a call's property is checked like any other, and a generator
+// range beside it stays one range for the callee.
+TEST(CodeValidator, ArrayBoundsChecksCallProperties) {
+  const std::string inBounds = R"(
+use Desktop version 1.0
+
+module Func {
+}
+
+signal Arr[4] { default: [10, 20, 30, 40] type: Int }
+
+Func(range: [0..8] value: Arr[3]);
+)";
+  EXPECT_FALSE(hasBoundsError(
+      validateStrideSnippet(inBounds, "temp_validator_bounds_call_ok.stride")));
+
+  const std::string outOfBounds = R"(
+use Desktop version 1.0
+
+module Func {
+}
+
+signal Arr[4] { default: [10, 20, 30, 40] type: Int }
+
+Func(range: [0..8] value: Arr[4]);
+)";
+  EXPECT_TRUE(hasBoundsError(validateStrideSnippet(
+      outOfBounds, "temp_validator_bounds_call_oob.stride")));
 }
 

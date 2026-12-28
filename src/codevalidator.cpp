@@ -25,8 +25,11 @@
 
 #include "stride/stridegen/codevalidator.hpp"
 
+#include "stride/parser/arraynode.h"
 #include "stride/parser/expressionnode.h"
+#include "stride/parser/generatorrangenode.h"
 #include "stride/parser/memberaccessnode.h"
+#include "stride/parser/rangenode.h"
 #include "stride/parser/valuenode.h"
 #include "stride/stridegen/codeanalysis.hpp"
 #include "stride/stridegen/resourceresolver.hpp"
@@ -2194,6 +2197,7 @@ void CodeValidator::validate() {
 
   ASTValidation::validateArrayIndices(m_tree, m_errors);
   validateArraySizes(m_tree, m_errors, {});
+  validateArrayBounds(m_tree, m_errors, {});
   ASTValidation::validateSymbolUniqueness({{nullptr, m_tree->getChildren()}},
                                           m_tree, m_errors);
   validateStreamSizes(m_tree, m_errors, {});
@@ -2479,6 +2483,202 @@ void CodeValidator::validateArraySizes(const ASTNode &node,
   }
   for (const ASTNode &child : node->getChildren()) {
     validateArraySizes(child, errors, childScope);
+  }
+}
+
+void CodeValidator::validateArrayBounds(const ASTNode &node,
+                                        std::vector<LangError> &errors,
+                                        const ScopeStack &scope,
+                                        bool isWriteTarget) {
+  if (!node) {
+    return;
+  }
+
+  if (node->getNodeType() == AST::Declaration ||
+      node->getNodeType() == AST::ArrayDeclaration) {
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    if (decl->getEntityType() == "connection") {
+      return;
+    }
+    ScopeStack childScope = scope;
+    auto members = ASTQuery::getModuleEntities(decl);
+    if (members.empty()) {
+      members = ASTQuery::getStateMachineEntities(decl);
+    }
+    if (!members.empty()) {
+      childScope.push_back({decl, members});
+    }
+    if (node->getNodeType() == AST::ArrayDeclaration) {
+      // decl->getArrayIndex() is the declared size specifier, not an element
+      // access; only validate expressions inside its size list.
+      if (auto arrIdx = decl->getArrayIndex(); arrIdx && arrIdx->index()) {
+        for (const auto &idxChild : arrIdx->index()->getChildren()) {
+          validateArrayBounds(idxChild, errors, childScope, false);
+        }
+      }
+      for (const auto &prop : decl->getProperties()) {
+        if (prop && prop->getValue()) {
+          validateArrayBounds(prop->getValue(), errors, childScope, false);
+        }
+      }
+      return;
+    }
+    for (const ASTNode &child : node->getChildren()) {
+      validateArrayBounds(child, errors, childScope, false);
+    }
+    return;
+  }
+
+  if (node->getNodeType() == AST::Stream) {
+    auto stream = std::static_pointer_cast<StreamNode>(node);
+    validateArrayBounds(stream->getLeft(), errors, scope, isWriteTarget);
+    validateArrayBounds(stream->getRight(), errors, scope, true);
+    return;
+  }
+
+  if (node->getNodeType() == AST::Function) {
+    auto func = std::static_pointer_cast<FunctionNode>(node);
+    for (const auto &prop : func->getProperties()) {
+      if (prop && prop->getValue()) {
+        validateArrayBounds(prop->getValue(), errors, scope, false);
+      }
+    }
+    return;
+  }
+
+  if (node->getNodeType() == AST::Expression) {
+    for (const ASTNode &child : node->getChildren()) {
+      validateArrayBounds(child, errors, scope, false);
+    }
+    return;
+  }
+
+  if (node->getNodeType() == AST::List) {
+    for (const ASTNode &child : node->getChildren()) {
+      validateArrayBounds(child, errors, scope, isWriteTarget);
+    }
+    return;
+  }
+
+  if (node->getNodeType() == AST::Array) {
+    auto arrayNode = std::static_pointer_cast<ArrayNode>(node);
+    auto indexList = arrayNode->index();
+    if (!indexList) {
+      return;
+    }
+    for (const auto &idx : indexList->getChildren()) {
+      validateArrayBounds(idx, errors, scope, false);
+    }
+
+    auto targetDecl = ASTQuery::findDeclarationForNode(arrayNode, scope, m_tree);
+    bool hasStaticSize = false;
+    int64_t declSize = -1;
+    if (targetDecl &&
+        (targetDecl->getNodeType() == AST::ArrayDeclaration ||
+         targetDecl->getEntityType() == "buffer" ||
+         ASTQuery::isGenerator(targetDecl))) {
+      std::vector<LangError> szErrors;
+      int sz = ASTQuery::getEntityDeclaredSize(targetDecl, scope, m_tree,
+                                               &szErrors);
+      if (szErrors.empty() && sz >= 0) {
+        hasStaticSize = true;
+        declSize = sz;
+      }
+    }
+
+    auto emitOutOfBounds = [&](const std::string &idxToken) {
+      LangError error;
+      error.type = LangError::ArrayIndexOutOfBounds;
+      arrayNode->copyLocationTo(error);
+      error.errorTokens.push_back(arrayNode->getName());
+      error.errorTokens.push_back(idxToken);
+      if (hasStaticSize) {
+        error.errorTokens.push_back(std::to_string(declSize));
+      }
+      errors.push_back(error);
+    };
+
+    for (const auto &idx : indexList->getChildren()) {
+      if (!idx) {
+        continue;
+      }
+      if (idx->getNodeType() == AST::Range) {
+        auto range = std::static_pointer_cast<RangeNode>(idx);
+        std::vector<LangError> startErrs;
+        std::vector<LangError> endErrs;
+        int64_t start = ASTFunctions::evaluateConstInteger(
+            range->startIndex(), scope, m_tree, &startErrs);
+        int64_t end = ASTFunctions::evaluateConstInteger(
+            range->endIndex(), scope, m_tree, &endErrs);
+        const bool badStart =
+            startErrs.empty() &&
+            (start < 0 || (hasStaticSize && start >= declSize));
+        const bool badEnd =
+            endErrs.empty() &&
+            (end < 0 || (hasStaticSize && end >= declSize));
+        const bool inverted =
+            startErrs.empty() && endErrs.empty() && start > end;
+        if (badStart || badEnd || inverted) {
+          const std::string tok =
+              (startErrs.empty() ? std::to_string(start) : "?") + ":" +
+              (endErrs.empty() ? std::to_string(end) : "?");
+          emitOutOfBounds(tok);
+        }
+      } else if (idx->getNodeType() == AST::GeneratorRange) {
+        auto genRange = std::static_pointer_cast<GeneratorRangeNode>(idx);
+        std::vector<LangError> startErrs;
+        std::vector<LangError> endErrs;
+        std::vector<LangError> stepErrs;
+        int64_t start = ASTFunctions::evaluateConstInteger(
+            genRange->startIndex(), scope, m_tree, &startErrs);
+        int64_t end = ASTFunctions::evaluateConstInteger(
+            genRange->endIndex(), scope, m_tree, &endErrs);
+        int64_t step = 1;
+        if (genRange->stepIndex()) {
+          step = ASTFunctions::evaluateConstInteger(
+              genRange->stepIndex(), scope, m_tree, &stepErrs);
+        }
+        if (startErrs.empty() && endErrs.empty() && stepErrs.empty() &&
+            step != 0) {
+          auto isOob = [&](int64_t v) {
+            return (v < 0 && isWriteTarget) ||
+                   (v >= 0 && hasStaticSize && v >= declSize);
+          };
+          if (step > 0 && end >= start) {
+            for (int64_t v = start; v <= end; v += step) {
+              if (isOob(v)) {
+                emitOutOfBounds(std::to_string(v));
+                break;
+              }
+            }
+          } else if (step < 0 && end <= start) {
+            for (int64_t v = start; v >= end; v += step) {
+              if (isOob(v)) {
+                emitOutOfBounds(std::to_string(v));
+                break;
+              }
+            }
+          }
+        }
+      } else {
+        std::vector<LangError> evalErrs;
+        int64_t k =
+            ASTFunctions::evaluateConstInteger(idx, scope, m_tree, &evalErrs);
+        if (evalErrs.empty()) {
+          // Negative constant reads fold to 0 / off; negative constant writes
+          // and non-negative indices >= N are compile-time errors.
+          if ((k < 0 && isWriteTarget) ||
+              (k >= 0 && hasStaticSize && k >= declSize)) {
+            emitOutOfBounds(std::to_string(k));
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  for (const ASTNode &child : node->getChildren()) {
+    validateArrayBounds(child, errors, scope, false);
   }
 }
 

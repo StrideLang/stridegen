@@ -107,6 +107,8 @@ private:
 
   void validateArraySizes(const ASTNode &node, std::vector<LangError> &errors,
                           const ScopeStack &scope);
+  void validateArrayBounds(const ASTNode &node, std::vector<LangError> &errors,
+                           const ScopeStack &scope, bool isWriteTarget = false);
   void validateStreamSizes(const ASTNode &tree, std::vector<LangError> &errors,
                            const ScopeStack &scope);
   void validateLoopIteratorTripCounts(const ASTNode &tree,

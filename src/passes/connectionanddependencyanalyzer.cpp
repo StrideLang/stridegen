@@ -314,6 +314,10 @@ void ConnectionAndDependencyAnalyzer::storeDeclarationsForNode(
         node->setCompilerProperty("declaration", decl);
       }
     }
+    if (node->getNodeType() == AST::Array) {
+      storeDeclarationsForNode(
+          std::static_pointer_cast<ArrayNode>(node)->index(), scopeStack, tree);
+    }
   } else if (node->getNodeType() == AST::Expression ||
              node->getNodeType() == AST::List) {
     for (const auto &child : node->getChildren()) {

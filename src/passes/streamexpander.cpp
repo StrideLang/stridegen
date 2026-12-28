@@ -12,6 +12,8 @@
 #include "rateandtyperesolver.hpp"
 #include "stride/parser/arraynode.h"
 #include "stride/parser/entitynode.h"
+#include "stride/parser/expressionnode.h"
+#include "stride/parser/functionnode.h"
 #include "stride/parser/generatorrangenode.h"
 #include "stride/parser/listnode.h"
 #include "stride/parser/propertynode.h"
@@ -37,10 +39,13 @@ ASTNode makeZeroOrFalseForArrayDecl(const std::shared_ptr<DeclarationNode> &decl
   const char *file = fileName.c_str();
   int line = locNode->getLine();
   if (decl) {
-    if (decl->getEntityType() == "switch" ||
-        CodeAnalysis::getDataTypeForDeclaration(decl, scope, tree) ==
-            DataTypes::Switch) {
+    const std::string dt =
+        CodeAnalysis::getDataTypeForDeclaration(decl, scope, tree);
+    if (decl->getEntityType() == "switch" || dt == DataTypes::Switch) {
       return std::make_shared<ValueNode>(false, file, line);
+    }
+    if (decl->getEntityType() == "string" || dt == DataTypes::String) {
+      return std::make_shared<ValueNode>(std::string(""), file, line);
     }
     return std::make_shared<ValueNode>(static_cast<int64_t>(0), file, line);
   }
@@ -48,7 +53,7 @@ ASTNode makeZeroOrFalseForArrayDecl(const std::shared_ptr<DeclarationNode> &decl
 }
 
 ASTNode expandRangesInASTNode(const ASTNode &node, const ScopeStack &scope,
-                              const ASTNode &tree) {
+                              const ASTNode &tree, bool isWriteTarget = false) {
   if (!node) {
     return nullptr;
   }
@@ -82,9 +87,51 @@ ASTNode expandRangesInASTNode(const ASTNode &node, const ScopeStack &scope,
 
   if (node->getNodeType() == AST::Stream) {
     auto s = std::static_pointer_cast<StreamNode>(node);
-    s->setLeft(expandRangesInASTNode(s->getLeft(), scope, tree));
-    s->setRight(expandRangesInASTNode(s->getRight(), scope, tree));
+    s->setLeft(expandRangesInASTNode(s->getLeft(), scope, tree, isWriteTarget));
+    s->setRight(expandRangesInASTNode(s->getRight(), scope, tree, true));
     return s;
+  }
+
+  if (node->getNodeType() == AST::Expression) {
+    auto expr = std::static_pointer_cast<ExpressionNode>(node);
+    if (expr->isUnary()) {
+      expr->replaceValue(
+          expandRangesInASTNode(expr->getValue(), scope, tree, false));
+    } else {
+      expr->replaceLeft(
+          expandRangesInASTNode(expr->getLeft(), scope, tree, false));
+      expr->replaceRight(
+          expandRangesInASTNode(expr->getRight(), scope, tree, false));
+    }
+    return expr;
+  }
+
+  if (node->getNodeType() == AST::Function) {
+    // A generator range in a call's property is the callee's to read
+    // (Func(range: [0:8]) passes one range, not nine values), so it is left
+    // as it is; only the array accesses around it are expanded.
+    std::function<ASTNode(const ASTNode &)> expandCallProperty =
+        [&](const ASTNode &value) -> ASTNode {
+      if (!value || value->getNodeType() == AST::GeneratorRange) {
+        return value;
+      }
+      if (value->getNodeType() == AST::List) {
+        auto newList = std::make_shared<ListNode>(
+            nullptr, value->getFilename().c_str(), value->getLine());
+        for (const auto &child : value->getChildren()) {
+          newList->addChild(expandCallProperty(child));
+        }
+        return newList;
+      }
+      return expandRangesInASTNode(value, scope, tree, false);
+    };
+    auto func = std::static_pointer_cast<FunctionNode>(node);
+    for (const auto &prop : func->getProperties()) {
+      if (prop && prop->getValue()) {
+        prop->replaceValue(expandCallProperty(prop->getValue()));
+      }
+    }
+    return func;
   }
 
   if (node->getNodeType() == AST::Array) {
@@ -94,6 +141,22 @@ ASTNode expandRangesInASTNode(const ASTNode &node, const ScopeStack &scope,
       return node;
     }
 
+    auto arrayDecl = ASTQuery::findDeclarationForNode(arrayNode, scope, tree);
+    bool hasStaticSize = false;
+    int64_t declSize = -1;
+    if (arrayDecl &&
+        (arrayDecl->getNodeType() == AST::ArrayDeclaration ||
+         arrayDecl->getEntityType() == "buffer" ||
+         ASTQuery::isGenerator(arrayDecl))) {
+      std::vector<LangError> szErrors;
+      int sz =
+          ASTQuery::getEntityDeclaredSize(arrayDecl, scope, tree, &szErrors);
+      if (szErrors.empty() && sz >= 0) {
+        hasStaticSize = true;
+        declSize = sz;
+      }
+    }
+
     auto resolveArrayElement =
         [&](const std::string &arrayName, const ASTNode &idxNode,
             const std::vector<std::string> &ns) -> ASTNode {
@@ -101,9 +164,13 @@ ASTNode expandRangesInASTNode(const ASTNode &node, const ScopeStack &scope,
       int64_t evaluatedIdx = ASTFunctions::evaluateConstInteger(
           idxNode, scope, tree, &evalErrors);
       if (evalErrors.empty()) {
-        if (evaluatedIdx < 0) {
-          auto decl =
-              ASTQuery::findDeclarationByName(arrayName, scope, tree, ns);
+        // Negative constant reads fold to 0 / off (e.g. -1 off-the-board
+        // neighbour-table sentinels). Out-of-bounds positive indices and
+        // negative write targets are preserved for CodeValidator to reject.
+        if (evaluatedIdx < 0 && !isWriteTarget) {
+          auto decl = arrayDecl ? arrayDecl
+                                : ASTQuery::findDeclarationByName(
+                                      arrayName, scope, tree, ns);
           return makeZeroOrFalseForArrayDecl(decl, node, scope, tree);
         }
         auto singleIdxList = std::make_shared<ListNode>(
@@ -125,20 +192,28 @@ ASTNode expandRangesInASTNode(const ASTNode &node, const ScopeStack &scope,
     std::vector<ASTNode> expandedIndexItems;
     for (const auto &idx : indexList->getChildren()) {
       if (idx && idx->getNodeType() == AST::Range) {
-        hasCollection = true;
         auto range = std::static_pointer_cast<RangeNode>(idx);
+        std::vector<LangError> startErrs;
+        std::vector<LangError> endErrs;
         int64_t start = ASTFunctions::evaluateConstInteger(
-            range->startIndex(), scope, tree, nullptr);
-        int64_t end = ASTFunctions::evaluateConstInteger(range->endIndex(),
-                                                         scope, tree, nullptr);
-        if (end >= start) {
+            range->startIndex(), scope, tree, &startErrs);
+        int64_t end = ASTFunctions::evaluateConstInteger(
+            range->endIndex(), scope, tree, &endErrs);
+        const bool validConstSlice =
+            startErrs.empty() && endErrs.empty() && start >= 0 &&
+            end >= start && (!hasStaticSize || end < declSize);
+        if (validConstSlice) {
+          hasCollection = true;
           for (int64_t i = start; i <= end; ++i) {
             expandedIndexItems.push_back(std::make_shared<ValueNode>(
                 i, node->getFilename().c_str(), node->getLine()));
           }
+        } else {
+          // Preserve invalid or out-of-bounds slices for CodeValidator
+          expandedIndexItems.push_back(idx);
         }
       } else {
-        auto expIdx = expandRangesInASTNode(idx, scope, tree);
+        auto expIdx = expandRangesInASTNode(idx, scope, tree, false);
         if (expIdx && expIdx->getNodeType() == AST::List) {
           hasCollection = true;
           for (const auto &sub : expIdx->getChildren()) {
@@ -154,18 +229,28 @@ ASTNode expandRangesInASTNode(const ASTNode &node, const ScopeStack &scope,
       auto expandedList = std::make_shared<ListNode>(
           nullptr, node->getFilename().c_str(), node->getLine());
       for (const auto &idxItem : expandedIndexItems) {
-        expandedList->addChild(resolveArrayElement(
-            arrayNode->getName(), idxItem, arrayNode->getNamespaceList()));
+        if (idxItem && idxItem->getNodeType() == AST::Range) {
+          auto singleRangeList = std::make_shared<ListNode>(
+              idxItem->deepCopy(), node->getFilename().c_str(),
+              node->getLine());
+          expandedList->addChild(std::make_shared<ArrayNode>(
+              arrayNode->getName(), singleRangeList,
+              node->getFilename().c_str(), node->getLine(),
+              arrayNode->getNamespaceList()));
+        } else {
+          expandedList->addChild(resolveArrayElement(
+              arrayNode->getName(), idxItem, arrayNode->getNamespaceList()));
+        }
       }
       return expandedList;
     }
-    if (expandedIndexItems.size() == 1) {
+    if (expandedIndexItems.size() == 1 &&
+        expandedIndexItems[0]->getNodeType() != AST::Range) {
       std::vector<LangError> evalErrors;
       int64_t evaluatedIdx = ASTFunctions::evaluateConstInteger(
           expandedIndexItems[0], scope, tree, &evalErrors);
-      if (evalErrors.empty() && evaluatedIdx < 0) {
-        auto decl = ASTQuery::findDeclarationForNode(arrayNode, scope, tree);
-        return makeZeroOrFalseForArrayDecl(decl, node, scope, tree);
+      if (evalErrors.empty() && evaluatedIdx < 0 && !isWriteTarget) {
+        return makeZeroOrFalseForArrayDecl(arrayDecl, node, scope, tree);
       }
     }
     return node;
@@ -176,7 +261,7 @@ ASTNode expandRangesInASTNode(const ASTNode &node, const ScopeStack &scope,
     auto newList = std::make_shared<ListNode>(
         nullptr, node->getFilename().c_str(), node->getLine());
     for (const auto &child : listNode->getChildren()) {
-      auto expChild = expandRangesInASTNode(child, scope, tree);
+      auto expChild = expandRangesInASTNode(child, scope, tree, isWriteTarget);
       if (child && child->getNodeType() == AST::GeneratorRange && expChild &&
           expChild->getNodeType() == AST::List) {
         for (const auto &item : expChild->getChildren()) {
@@ -400,10 +485,16 @@ std::vector<ASTNode> StreamExpander::expandSingleIndexedStream(
       if (subStream->getLeft() &&
           subStream->getLeft()->getNodeType() == AST::Function) {
         funcNode = std::static_pointer_cast<FunctionNode>(subStream->getLeft());
-        outNode = expandRangesInASTNode(subStream->getRight(), scope, tree);
+        funcNode = std::static_pointer_cast<FunctionNode>(
+            expandRangesInASTNode(funcNode, scope, tree, false));
+        subStream->setLeft(funcNode);
+        outNode =
+            expandRangesInASTNode(subStream->getRight(), scope, tree, true);
       }
     } else if (right->getNodeType() == AST::Function) {
-      funcNode = std::static_pointer_cast<FunctionNode>(right);
+      funcNode = std::static_pointer_cast<FunctionNode>(
+          expandRangesInASTNode(right, scope, tree, false));
+      stream->setRight(funcNode);
     }
   }
 
@@ -411,10 +502,12 @@ std::vector<ASTNode> StreamExpander::expandSingleIndexedStream(
     stream->setLeft(left);
     if (right && right->getNodeType() == AST::Stream) {
       auto subStream = std::static_pointer_cast<StreamNode>(right);
+      subStream->setLeft(
+          expandRangesInASTNode(subStream->getLeft(), scope, tree, true));
       subStream->setRight(
-          expandRangesInASTNode(subStream->getRight(), scope, tree));
+          expandRangesInASTNode(subStream->getRight(), scope, tree, true));
     } else if (right) {
-      stream->setRight(expandRangesInASTNode(right, scope, tree));
+      stream->setRight(expandRangesInASTNode(right, scope, tree, true));
     }
     return {};
   }
@@ -449,8 +542,9 @@ std::vector<ASTNode> StreamExpander::expandSingleIndexedStream(
   const bool outputsToArrays =
       tailHead && tailHead->getNodeType() == AST::Function;
   if (tailHead) {
-    outNode = outputsToArrays ? nullptr
-                              : expandRangesInASTNode(tailHead, scope, tree);
+    outNode = outputsToArrays
+                  ? nullptr
+                  : expandRangesInASTNode(tailHead, scope, tree, true);
   }
 
   int64_t N = 0;
