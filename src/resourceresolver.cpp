@@ -631,5 +631,15 @@ ResourceResolver::numberProperty(const std::shared_ptr<DeclarationNode> &decl,
       (value->getNodeType() == AST::Int || value->getNodeType() == AST::Real)) {
     return std::static_pointer_cast<ValueNode>(value)->toReal();
   }
+  if (value && value->getNodeType() == AST::Switch) {
+    return std::static_pointer_cast<ValueNode>(value)->getSwitchValue() ? 1.0
+                                                                        : 0.0;
+  }
   return std::numeric_limits<double>::quiet_NaN();
+}
+
+bool ResourceResolver::isSwitchSetting(
+    const std::shared_ptr<DeclarationNode> &config) {
+  auto type = config ? config->getPropertyValue("type") : nullptr;
+  return type && stripQualifier(ASTQuery::getNodeName(type)) == "Switch";
 }

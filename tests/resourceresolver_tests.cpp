@@ -134,11 +134,15 @@ TEST(ResourceResolver, RuntimeSettingsFromFramework) {
     }
   }
   ASSERT_FALSE(timer.empty());
-  ASSERT_EQ(plan.runtimeSettings[timer].size(), 1u);
+  // _TimerRate, then _FlushDenormals
+  ASSERT_EQ(plan.runtimeSettings[timer].size(), 2u);
   const auto &setting = plan.runtimeSettings[timer][0];
   EXPECT_EQ(setting.name, "_TimerRate");
   EXPECT_EQ(setting.resource, "_TimerThread");
   EXPECT_DOUBLE_EQ(setting.defaultValue, 1000.0);
+  const auto &flush = plan.runtimeSettings[timer][1];
+  EXPECT_EQ(flush.name, "_FlushDenormals");
+  EXPECT_DOUBLE_EQ(flush.defaultValue, 0.0); // default: off
 }
 
 // Putting a stream in the audio domain brings its driver, its sources and
@@ -238,7 +242,7 @@ domainSettings TimerSettings {
   }
   const std::string timer = driverDomain(r.plan, "timerThread");
   ASSERT_FALSE(timer.empty());
-  ASSERT_EQ(r.plan.runtimeSettings[timer].size(), 1u);
+  ASSERT_EQ(r.plan.runtimeSettings[timer].size(), 2u);
   const auto &setting = r.plan.runtimeSettings[timer][0];
   EXPECT_EQ(setting.name, "_TimerRate");
   EXPECT_TRUE(setting.given);
@@ -251,7 +255,7 @@ TEST(DomainSettings, DefaultWhenNotGiven) {
   auto r = resolveDesktop(kTimerProgram, "temp_domainsettings_default.stride");
   ASSERT_NE(r.tree, nullptr);
   const std::string timer = driverDomain(r.plan, "timerThread");
-  ASSERT_EQ(r.plan.runtimeSettings[timer].size(), 1u);
+  ASSERT_EQ(r.plan.runtimeSettings[timer].size(), 2u);
   EXPECT_FALSE(r.plan.runtimeSettings[timer][0].given);
   EXPECT_DOUBLE_EQ(r.plan.runtimeSettings[timer][0].value, 1000.0);
 }
@@ -347,7 +351,8 @@ domainSettings NotANumber {
   ASSERT_NE(r.tree, nullptr);
   auto messages = settingsErrors(r.errors, "NotANumber");
   ASSERT_EQ(messages.size(), 1u);
-  EXPECT_NE(messages[0].find("needs a number or on/off"), std::string::npos)
+  EXPECT_NE(messages[0].find("needs a number written in place"),
+            std::string::npos)
       << messages[0];
 }
 
@@ -429,4 +434,79 @@ domainSettings AudioSettings {
   auto value = constant->getPropertyValue("value");
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(std::static_pointer_cast<ValueNode>(value)->getIntValue(), 128);
+}
+
+// _FlushDenormals is a setting of every domain that has a thread of its own
+// (the loop, timer and audio domains), and takes on or off
+TEST(DomainSettings, FlushDenormals) {
+  auto r = resolveDesktop(R"(
+signal L { type: Int default: 0 domain: PlatformLoopDomain }
+L + 1 >> L;
+signal T { type: Int default: 0 domain: PlatformTimerDomain }
+T + 1 >> T;
+signal A { default: 0.0 domain: PlatformAudioDomain }
+A + 1.0 >> A;
+
+domainSettings LoopSettings {
+    domain: PlatformLoopDomain
+    flushDenormals: on
+}
+domainSettings AudioSettings {
+    domain: PlatformAudioDomain
+    flushDenormals: on
+}
+)",
+                          "temp_domainsettings_flush.stride");
+  ASSERT_NE(r.tree, nullptr);
+  for (const auto &error : r.errors) {
+    ADD_FAILURE() << error.getErrorText();
+  }
+  auto flushOf = [&](const std::string &driver) -> const ResourcePlan::RuntimeSetting * {
+    for (const auto &setting : r.plan.runtimeSettings[driverDomain(r.plan, driver)]) {
+      if (setting.name == "_FlushDenormals") {
+        return &setting;
+      }
+    }
+    return nullptr;
+  };
+  for (const char *driver : {"mainLoop", "timerThread", "rtaudio"}) {
+    ASSERT_NE(flushOf(driver), nullptr) << driver;
+  }
+  EXPECT_TRUE(flushOf("mainLoop")->given);
+  EXPECT_DOUBLE_EQ(flushOf("mainLoop")->value, 1.0);
+  EXPECT_FALSE(flushOf("timerThread")->given);
+  EXPECT_DOUBLE_EQ(flushOf("timerThread")->value, 0.0);
+  // The audio domain's setting is its block domain's, whose driver runs it
+  auto audio = r.plan.runtimeSettings.find("DesktopAudioDomain");
+  ASSERT_NE(audio, r.plan.runtimeSettings.end());
+  bool given = false;
+  for (const auto &setting : audio->second) {
+    given = given || (setting.name == "_FlushDenormals" && setting.given &&
+                      setting.value == 1.0);
+  }
+  EXPECT_TRUE(given);
+}
+
+// A switch setting takes on or off, a number setting takes a number
+TEST(DomainSettings, SwitchAndNumberValues) {
+  auto r = resolveDesktop(std::string(kTimerProgram) + R"(
+domainSettings FlushAsNumber {
+    domain: PlatformTimerDomain
+    flushDenormals: 1
+}
+domainSettings RateAsSwitch {
+    domain: PlatformTimerDomain
+    timerRate: on
+}
+)",
+                          "temp_domainsettings_switch.stride");
+  ASSERT_NE(r.tree, nullptr);
+  auto flush = settingsErrors(r.errors, "FlushAsNumber");
+  ASSERT_EQ(flush.size(), 1u);
+  EXPECT_NE(flush[0].find("'flushDenormals' needs on or off"), std::string::npos)
+      << flush[0];
+  auto rate = settingsErrors(r.errors, "RateAsSwitch");
+  ASSERT_EQ(rate.size(), 1u);
+  EXPECT_NE(rate[0].find("'timerRate' needs a number"), std::string::npos)
+      << rate[0];
 }

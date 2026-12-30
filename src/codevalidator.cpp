@@ -1768,17 +1768,18 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
       }
       auto config = plan.settingDecls[entry.name];
       const auto type = entry.value ? entry.value->getNodeType() : AST::None;
+      const bool isSwitch = ResourceResolver::isSwitchSetting(config);
       double value = 0;
-      if (type == AST::Int || type == AST::Real) {
-        value = std::static_pointer_cast<ValueNode>(entry.value)->toReal();
-      } else if (type == AST::Switch) {
+      if (isSwitch && type == AST::Switch) {
         value = std::static_pointer_cast<ValueNode>(entry.value)
                         ->getSwitchValue()
                     ? 1.0
                     : 0.0;
+      } else if (!isSwitch && (type == AST::Int || type == AST::Real)) {
+        value = std::static_pointer_cast<ValueNode>(entry.value)->toReal();
       } else {
-        fail("'" + entry.property +
-             "' needs a number or on/off written in place");
+        fail("'" + entry.property + "' needs " +
+             (isSwitch ? "on or off" : "a number") + " written in place");
         continue;
       }
       std::vector<double> allowed;

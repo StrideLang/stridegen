@@ -152,6 +152,8 @@ public:
   static std::string stringProperty(const std::shared_ptr<DeclarationNode> &decl,
                                     const std::string &propName);
   // An Int or Real property's value, or NaN
+  // A resourceConfiguration whose type is Switch (on/off, 1/0 at run time)
+  static bool isSwitchSetting(const std::shared_ptr<DeclarationNode> &config);
   static double numberProperty(const std::shared_ptr<DeclarationNode> &decl,
                                const std::string &propName);
 };
