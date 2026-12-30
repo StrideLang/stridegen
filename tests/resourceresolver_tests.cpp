@@ -19,8 +19,10 @@
 #include "stride/parser/strideparser.h"
 #include "stride/parser/valuenode.h"
 #include "stride/stridegen/coderesolver.hpp"
+#include "stride/stridegen/codevalidator.hpp"
 #include "stride/stridegen/resourceresolver.hpp"
 #include "stride/utils/astfunctions.h"
+#include "stride/utils/astquery.h"
 
 using namespace strd;
 
@@ -160,4 +162,271 @@ A + 1.0 >> A;
   EXPECT_EQ(plan.runtimeSources.size(), 2u);
   ASSERT_EQ(plan.resourceClaims["_Dev"].size(), 1u);
   EXPECT_EQ(plan.resourceClaims["_Dev"][0].first, "AudioDom");
+}
+
+namespace {
+
+// A Desktop program, resolved: its tree, resource plan and validator errors
+struct Resolved {
+  ASTNode tree;
+  ResourcePlan plan;
+  std::vector<LangError> errors;
+};
+
+Resolved resolveDesktop(const std::string &program, const char *fileName) {
+  {
+    std::ofstream out(fileName);
+    out << "use Desktop version 1.0\n\n" << program;
+  }
+  Resolved result;
+  result.tree = AST::parseFile(fileName);
+  std::remove(fileName);
+  if (!result.tree) {
+    return result;
+  }
+  ASTFunctions::preprocess(result.tree);
+  CodeResolver resolver(result.tree, ASTFunctions::getDefaultStrideRoot());
+  resolver.process();
+  result.plan = ResourceResolver::resolve(result.tree);
+  CodeValidator validator(result.tree);
+  result.errors = validator.getErrors();
+  return result;
+}
+
+std::string driverDomain(const ResourcePlan &plan, const std::string &driver) {
+  for (const auto &[domain, name] : plan.drivers) {
+    if (name == driver) {
+      return domain;
+    }
+  }
+  return {};
+}
+
+// The messages of the errors about domainSettings (ConstraintFail, named
+// after the domainSettings)
+std::vector<std::string> settingsErrors(const std::vector<LangError> &errors,
+                                        const std::string &declName) {
+  std::vector<std::string> messages;
+  for (const auto &error : errors) {
+    if (error.type == LangError::ConstraintFail &&
+        error.errorTokens.size() == 4 && error.errorTokens[0] == declName) {
+      messages.push_back(error.errorTokens[3]);
+    }
+  }
+  return messages;
+}
+
+const char *kTimerProgram =
+    "signal T { type: Int default: 0 domain: PlatformTimerDomain }\n"
+    "T + 1 >> T;\n";
+
+} // namespace
+
+// A runtime setting a domainSettings gives: the domain starts with that
+// value, and the declaration passes the schema (openProperties)
+TEST(DomainSettings, RuntimeSettingValue) {
+  auto r = resolveDesktop(std::string(kTimerProgram) + R"(
+domainSettings TimerSettings {
+    domain: PlatformTimerDomain
+    timerRate: 250
+}
+)",
+                          "temp_domainsettings_runtime.stride");
+  ASSERT_NE(r.tree, nullptr);
+  for (const auto &error : r.errors) {
+    ADD_FAILURE() << error.getErrorText();
+  }
+  const std::string timer = driverDomain(r.plan, "timerThread");
+  ASSERT_FALSE(timer.empty());
+  ASSERT_EQ(r.plan.runtimeSettings[timer].size(), 1u);
+  const auto &setting = r.plan.runtimeSettings[timer][0];
+  EXPECT_EQ(setting.name, "_TimerRate");
+  EXPECT_TRUE(setting.given);
+  EXPECT_DOUBLE_EQ(setting.value, 250.0);
+  EXPECT_DOUBLE_EQ(setting.defaultValue, 1000.0);
+}
+
+// Without a domainSettings, a setting keeps its default
+TEST(DomainSettings, DefaultWhenNotGiven) {
+  auto r = resolveDesktop(kTimerProgram, "temp_domainsettings_default.stride");
+  ASSERT_NE(r.tree, nullptr);
+  const std::string timer = driverDomain(r.plan, "timerThread");
+  ASSERT_EQ(r.plan.runtimeSettings[timer].size(), 1u);
+  EXPECT_FALSE(r.plan.runtimeSettings[timer][0].given);
+  EXPECT_DOUBLE_EQ(r.plan.runtimeSettings[timer][0].value, 1000.0);
+}
+
+// A setting fixed when the program is built: its constant takes the value
+const char *kAudioProgram =
+    "signal A { default: 0.0 domain: PlatformAudioBlockDomain }\n"
+    "A + 1.0 >> A;\n";
+
+TEST(DomainSettings, BuildTimeSettingValue) {
+  auto r = resolveDesktop(std::string(kAudioProgram) + R"(
+domainSettings AudioSettings {
+    domain: PlatformAudioBlockDomain
+    audioBlockSize: 128
+    audioBufferSize: 512
+}
+)",
+                          "temp_domainsettings_build.stride");
+  ASSERT_NE(r.tree, nullptr);
+  for (const auto &error : r.errors) {
+    ADD_FAILURE() << error.getErrorText();
+  }
+  auto constant = ASTQuery::findDeclarationByName("_AudioBlockSize", {}, r.tree);
+  ASSERT_NE(constant, nullptr);
+  auto value = constant->getPropertyValue("value");
+  ASSERT_NE(value, nullptr);
+  ASSERT_EQ(value->getNodeType(), AST::Int);
+  EXPECT_EQ(std::static_pointer_cast<ValueNode>(value)->getIntValue(), 128);
+
+  // audioBufferSize is a runtime setting: the domain starts with it
+  const std::string audio = driverDomain(r.plan, "rtaudio");
+  ASSERT_FALSE(audio.empty());
+  bool found = false;
+  for (const auto &setting : r.plan.runtimeSettings[audio]) {
+    if (setting.name == "_AudioBufferSize") {
+      found = true;
+      EXPECT_TRUE(setting.given);
+      EXPECT_DOUBLE_EQ(setting.value, 512.0);
+    }
+  }
+  EXPECT_TRUE(found);
+}
+
+// Each kind of mistake is reported at the domainSettings, saying what is
+// allowed
+TEST(DomainSettings, Errors) {
+  auto r = resolveDesktop(std::string(kTimerProgram) + R"(
+domainSettings Misspelled {
+    domain: PlatformTimerDomain
+    timeRate: 250
+}
+domainSettings OutOfRange {
+    domain: PlatformTimerDomain
+    timerRate: 0
+}
+domainSettings NotAllowed {
+    domain: PlatformAudioBlockDomain
+    audioBlockSize: 100
+}
+)",
+                          "temp_domainsettings_errors.stride");
+  ASSERT_NE(r.tree, nullptr);
+
+  auto misspelled = settingsErrors(r.errors, "Misspelled");
+  ASSERT_EQ(misspelled.size(), 1u);
+  EXPECT_NE(misspelled[0].find("'timeRate' is not a setting of"),
+            std::string::npos)
+      << misspelled[0];
+  EXPECT_NE(misspelled[0].find("Its settings: timerRate"), std::string::npos)
+      << misspelled[0];
+
+  auto outOfRange = settingsErrors(r.errors, "OutOfRange");
+  ASSERT_EQ(outOfRange.size(), 1u);
+  EXPECT_NE(outOfRange[0].find("'timerRate' cannot be 0"), std::string::npos)
+      << outOfRange[0];
+
+  // Nothing runs in the audio domain, so its settings are not used
+  auto notAllowed = settingsErrors(r.errors, "NotAllowed");
+  ASSERT_EQ(notAllowed.size(), 1u);
+  EXPECT_NE(notAllowed[0].find("Nothing runs in"), std::string::npos)
+      << notAllowed[0];
+
+}
+
+TEST(DomainSettings, ValueMustBeALiteral) {
+  auto r = resolveDesktop(std::string(kTimerProgram) + R"(
+domainSettings NotANumber {
+    domain: PlatformTimerDomain
+    timerRate: "fast"
+}
+)",
+                          "temp_domainsettings_literal.stride");
+  ASSERT_NE(r.tree, nullptr);
+  auto messages = settingsErrors(r.errors, "NotANumber");
+  ASSERT_EQ(messages.size(), 1u);
+  EXPECT_NE(messages[0].find("needs a number or on/off"), std::string::npos)
+      << messages[0];
+}
+
+// Settings for a domain do not make it run: no driver or native library
+// for a domain only a domainSettings names
+TEST(DomainSettings, DoNotActivateTheDomain) {
+  auto r = resolveDesktop(std::string(kTimerProgram) + R"(
+domainSettings AudioSettings {
+    domain: PlatformAudioBlockDomain
+    audioBufferSize: 512
+}
+)",
+                          "temp_domainsettings_inactive.stride");
+  ASSERT_NE(r.tree, nullptr);
+  EXPECT_TRUE(driverDomain(r.plan, "rtaudio").empty());
+  EXPECT_TRUE(r.plan.nativeDependencies.empty());
+  auto messages = settingsErrors(r.errors, "AudioSettings");
+  ASSERT_EQ(messages.size(), 1u);
+  EXPECT_NE(messages[0].find("Nothing runs in"), std::string::npos)
+      << messages[0];
+}
+
+TEST(DomainSettings, ValueNotInPossibleValues) {
+  auto r = resolveDesktop(std::string(kAudioProgram) + R"(
+domainSettings AudioSettings {
+    domain: PlatformAudioBlockDomain
+    audioBlockSize: 100
+}
+)",
+                          "temp_domainsettings_possible.stride");
+  ASSERT_NE(r.tree, nullptr);
+  auto messages = settingsErrors(r.errors, "AudioSettings");
+  ASSERT_EQ(messages.size(), 1u);
+  EXPECT_NE(messages[0].find("'audioBlockSize' cannot be 100. It can be: 16, "
+                             "32, 64, 128, 256, 512, 1024"),
+            std::string::npos)
+      << messages[0];
+}
+
+TEST(DomainSettings, GivenTwice) {
+  auto r = resolveDesktop(std::string(kTimerProgram) + R"(
+domainSettings First {
+    domain: PlatformTimerDomain
+    timerRate: 250
+}
+domainSettings Second {
+    domain: PlatformTimerDomain
+    timerRate: 500
+}
+)",
+                          "temp_domainsettings_twice.stride");
+  ASSERT_NE(r.tree, nullptr);
+  auto messages = settingsErrors(r.errors, "Second");
+  ASSERT_EQ(messages.size(), 1u);
+  EXPECT_NE(messages[0].find("is given more than once"), std::string::npos)
+      << messages[0];
+}
+
+// The audio domain shares its block domain's resources, so the device's
+// settings can be given for either (the example in doc/desktop.md)
+TEST(DomainSettings, AudioDomainHasTheDeviceSettings) {
+  auto r = resolveDesktop(R"(
+signal A { default: 0.0 domain: PlatformAudioDomain }
+A + 1.0 >> A;
+
+domainSettings AudioSettings {
+    domain: PlatformAudioDomain
+    audioBufferSize: 512
+    audioBlockSize: 128
+}
+)",
+                          "temp_domainsettings_audio.stride");
+  ASSERT_NE(r.tree, nullptr);
+  for (const auto &error : r.errors) {
+    ADD_FAILURE() << error.getErrorText();
+  }
+  auto constant = ASTQuery::findDeclarationByName("_AudioBlockSize", {}, r.tree);
+  ASSERT_NE(constant, nullptr);
+  auto value = constant->getPropertyValue("value");
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(std::static_pointer_cast<ValueNode>(value)->getIntValue(), 128);
 }

@@ -40,12 +40,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <functional>
 #include <optional>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -1709,6 +1711,124 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
                      ": the ratio between them would be wrong after the "
                      "setting changes. Give it no rate, or run it on a "
                      "thread of its own"});
+    }
+  }
+
+  // domainSettings: each property names a setting of the domain's
+  // resources, and gives it a value the setting allows
+  {
+    auto settingsList = [&](const std::string &domain) {
+      std::string out;
+      auto it = plan.domainSettings.find(domain);
+      if (it != plan.domainSettings.end()) {
+        for (const auto &name : it->second) {
+          out += (out.empty() ? "" : ", ") +
+                 ResourcePlan::propertyForSetting(name);
+        }
+      }
+      return out.empty() ? std::string("none") : out;
+    };
+    auto number = [](double v) {
+      std::ostringstream ss;
+      ss << v;
+      return ss.str();
+    };
+    // Domain and setting -> where it was given; a build-time setting ->
+    // the value, as text, and the domain that gave it
+    std::map<std::pair<std::string, std::string>, ASTNode> givenAt;
+    std::map<std::string, std::pair<std::string, std::string>> buildValues;
+    for (const auto &entry : plan.settingValues) {
+      const ASTNode at = entry.value ? entry.value : ASTNode(entry.at);
+      auto fail = [&](const std::string &message) {
+        emitError(LangError::ConstraintFail, at,
+                  {entry.at ? entry.at->getName() : entry.property,
+                   at ? at->getFilename() : "",
+                   std::to_string(at ? at->getLine() : 0), message});
+      };
+      if (entry.domain.empty() || !allDomains.count(entry.domain)) {
+        fail("'" + entry.domain + "' is not a domain of this program");
+        continue;
+      }
+      if (!plan.isActive(entry.domain)) {
+        fail("Nothing runs in '" + entry.domain +
+             "', so its settings are not used");
+        continue;
+      }
+      const auto &names = plan.domainSettings[entry.domain];
+      if (std::find(names.begin(), names.end(), entry.name) == names.end()) {
+        fail("'" + entry.property + "' is not a setting of '" + entry.domain +
+             "'. Its settings: " + settingsList(entry.domain));
+        continue;
+      }
+      if (!givenAt.emplace(std::make_pair(entry.domain, entry.name), at)
+               .second) {
+        fail("'" + entry.property + "' of '" + entry.domain +
+             "' is given more than once");
+        continue;
+      }
+      auto config = plan.settingDecls[entry.name];
+      const auto type = entry.value ? entry.value->getNodeType() : AST::None;
+      double value = 0;
+      if (type == AST::Int || type == AST::Real) {
+        value = std::static_pointer_cast<ValueNode>(entry.value)->toReal();
+      } else if (type == AST::Switch) {
+        value = std::static_pointer_cast<ValueNode>(entry.value)
+                        ->getSwitchValue()
+                    ? 1.0
+                    : 0.0;
+      } else {
+        fail("'" + entry.property +
+             "' needs a number or on/off written in place");
+        continue;
+      }
+      std::vector<double> allowed;
+      if (auto values = config ? config->getPropertyValue("possibleValues")
+                               : nullptr;
+          values && values->getNodeType() == AST::List) {
+        for (const auto &v : values->getChildren()) {
+          if (v->getNodeType() == AST::Int || v->getNodeType() == AST::Real) {
+            allowed.push_back(std::static_pointer_cast<ValueNode>(v)->toReal());
+          }
+        }
+      }
+      if (!allowed.empty() &&
+          std::find(allowed.begin(), allowed.end(), value) == allowed.end()) {
+        std::string list;
+        for (double v : allowed) {
+          list += (list.empty() ? "" : ", ") + number(v);
+        }
+        fail("'" + entry.property + "' cannot be " + number(value) +
+             ". It can be: " + list);
+        continue;
+      }
+      const double minimum =
+          config ? ResourceResolver::numberProperty(config, "minimum")
+                 : std::nan("");
+      const double maximum =
+          config ? ResourceResolver::numberProperty(config, "maximum")
+                 : std::nan("");
+      if ((!std::isnan(minimum) && value < minimum) ||
+          (!std::isnan(maximum) && value > maximum)) {
+        fail("'" + entry.property + "' cannot be " + number(value) +
+             ". It can be from " + number(minimum) + " to " + number(maximum));
+        continue;
+      }
+      // A setting fixed when the program is built is one value for the
+      // whole program
+      auto runtime = config ? config->getPropertyValue("runtime") : nullptr;
+      const bool isRuntime =
+          runtime && runtime->getNodeType() == AST::Switch &&
+          std::static_pointer_cast<ValueNode>(runtime)->getSwitchValue();
+      if (!isRuntime) {
+        auto [it, inserted] = buildValues.emplace(
+            entry.name, std::make_pair(number(value), entry.domain));
+        if (!inserted && it->second.first != number(value)) {
+          fail("'" + entry.property +
+               "' is fixed when the program is built, so it has one value "
+               "for the whole program: '" +
+               it->second.second + "' gives it " + it->second.first);
+        }
+      }
     }
   }
 

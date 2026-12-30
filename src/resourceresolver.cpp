@@ -24,6 +24,7 @@
 #include "stride/stridegen/resourceresolver.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <functional>
 #include <limits>
 
@@ -202,6 +203,7 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
   // are declared
   std::map<std::string, std::shared_ptr<DeclarationNode>> nativeDecls;
   std::map<std::string, std::shared_ptr<DeclarationNode>> configDecls;
+  std::vector<std::shared_ptr<DeclarationNode>> settingsDecls;
 
   for (const auto &node : tree->getChildren()) {
     if (node->getNodeType() != AST::Declaration &&
@@ -230,6 +232,8 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
       // A resourceConfiguration the system turned into a constant
       configDecls[decl->getName()] =
           std::static_pointer_cast<DeclarationNode>(original);
+    } else if (et == "domainSettings") {
+      settingsDecls.push_back(decl);
     } else {
       auto periphProp = decl->getPropertyValue("peripheral");
       if (periphProp && periphProp->getNodeType() == AST::String) {
@@ -270,8 +274,10 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
     } else if (node->getNodeType() == AST::Declaration ||
                node->getNodeType() == AST::ArrayDeclaration) {
       auto decl = std::static_pointer_cast<DeclarationNode>(node);
+      // A domainSettings names a domain without running anything in it
       if (decl->getEntityType() != "_domainDefinition" &&
           decl->getEntityType() != "gameDefinition" &&
+          decl->getEntityType() != "domainSettings" &&
           !decl->getCompilerProperty("framework")) {
         std::string d =
             stripQualifier(CodeAnalysis::getNodeDomainName(decl, {}, tree));
@@ -457,9 +463,10 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
     }
   }
 
-  // The settings DomainConfigure can change in each active domain
+  // Each active domain's settings, and those DomainConfigure can change
   for (const auto &domName : plan.activeDomains) {
     auto &settings = plan.runtimeSettings[domName];
+    auto &allSettings = plan.domainSettings[domName];
     std::set<std::string> seen;
     // Resources in the order the domain names them, then the rest
     std::vector<std::string> ordered =
@@ -481,6 +488,7 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
           continue;
         }
         const auto &config = cIt->second;
+        allSettings.push_back(configName);
         auto runtime = config->getPropertyValue("runtime");
         if (!runtime || runtime->getNodeType() != AST::Switch ||
             !std::static_pointer_cast<ValueNode>(runtime)->getSwitchValue()) {
@@ -491,6 +499,7 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
         setting.resource = r;
         setting.label = stringProperty(config, "name");
         setting.defaultValue = numberProperty(config, "default");
+        setting.value = setting.defaultValue;
         setting.minimum = numberProperty(config, "minimum");
         setting.maximum = numberProperty(config, "maximum");
         if (auto values = config->getPropertyValue("possibleValues");
@@ -506,7 +515,76 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
       }
     }
   }
+  plan.settingDecls = configDecls;
+
+  // The values domainSettings give. CodeValidator::findResourceErrors checks
+  // them; here a runtime setting just takes its value.
+  for (const auto &decl : settingsDecls) {
+    std::string domain;
+    if (auto domainProp = decl->getPropertyValue("domain")) {
+      domain = domainProp->getNodeType() == AST::String
+                   ? std::static_pointer_cast<ValueNode>(domainProp)
+                         ->getStringValue()
+                   : ASTQuery::getNodeName(domainProp);
+      domain = stripQualifier(domain);
+    }
+    for (const auto &property : decl->getProperties()) {
+      if (!property || property->getName() == "domain" ||
+          property->getName() == "meta" ||
+          property->getCompilerProperty("defaultFilled")) {
+        continue;
+      }
+      ResourcePlan::SettingValue entry;
+      entry.domain = domain;
+      entry.property = property->getName();
+      entry.name = ResourcePlan::settingForProperty(entry.property);
+      entry.value = property->getValue();
+      entry.at = decl;
+      plan.settingValues.push_back(entry);
+
+      auto it = plan.runtimeSettings.find(domain);
+      if (it == plan.runtimeSettings.end() || !entry.value) {
+        continue;
+      }
+      for (auto &setting : it->second) {
+        if (setting.name != entry.name) {
+          continue;
+        }
+        const auto type = entry.value->getNodeType();
+        if (type == AST::Int || type == AST::Real) {
+          setting.value =
+              std::static_pointer_cast<ValueNode>(entry.value)->toReal();
+          setting.given = true;
+        } else if (type == AST::Switch) {
+          setting.value =
+              std::static_pointer_cast<ValueNode>(entry.value)->getSwitchValue()
+                  ? 1.0
+                  : 0.0;
+          setting.given = true;
+        }
+      }
+    }
+  }
   return plan;
+}
+
+std::string ResourcePlan::settingForProperty(const std::string &property) {
+  if (property.empty() || property[0] == '_') {
+    return property;
+  }
+  std::string name = "_" + property;
+  name[1] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[1])));
+  return name;
+}
+
+std::string ResourcePlan::propertyForSetting(const std::string &setting) {
+  if (setting.size() < 2 || setting[0] != '_') {
+    return setting;
+  }
+  std::string property = setting.substr(1);
+  property[0] =
+      static_cast<char>(std::tolower(static_cast<unsigned char>(property[0])));
+  return property;
 }
 
 std::vector<ResourcePlan::NativeDependency> ResourcePlan::natives() const {

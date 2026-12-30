@@ -98,9 +98,34 @@ struct ResourcePlan {
     double minimum = 0;       // NaN when it has none
     double maximum = 0;       // NaN when it has none
     std::vector<double> possibleValues;
+    // The value the domain starts with: defaultValue, or what a
+    // domainSettings gives it (given)
+    double value = 0;
+    bool given = false;
   };
   // Active domain -> its runtime settings, in resource order
   std::map<std::string, std::vector<RuntimeSetting>> runtimeSettings;
+
+  // Every resourceConfiguration of the program, by name
+  std::map<std::string, std::shared_ptr<DeclarationNode>> settingDecls;
+  // Active domain -> the names of all its settings (runtime or not), in
+  // resource order
+  std::map<std::string, std::vector<std::string>> domainSettings;
+
+  // A property of a domainSettings: a value for one of a domain's settings
+  struct SettingValue {
+    std::string domain;   // the domain it names
+    std::string property; // as written, e.g. audioBufferSize
+    std::string name;     // the setting that spells, e.g. _AudioBufferSize
+    ASTNode value;
+    std::shared_ptr<DeclarationNode> at; // the domainSettings
+  };
+  std::vector<SettingValue> settingValues; // program order
+
+  // The setting a domainSettings property names: audioBufferSize is
+  // _AudioBufferSize, and the reverse
+  static std::string settingForProperty(const std::string &property);
+  static std::string propertyForSetting(const std::string &setting);
 
   // The domain a top-level stream runs in
   std::string streamDomain(const std::shared_ptr<StreamNode> &stream,

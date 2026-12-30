@@ -24,6 +24,7 @@
 
 #include "stride/stridegen/stridesystem.hpp"
 #include "stride/stridegen/codeanalysis.hpp"
+#include "stride/stridegen/resourceresolver.hpp"
 #include "stride/stridegen/toolmanager.hpp"
 #include "stride/utils/astfunctions.h"
 #include "stride/utils/astquery.h"
@@ -1160,6 +1161,31 @@ void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
   }
   std::vector<ASTNode> newChildren = tree->getChildren();
 
+  // Values the program's domainSettings give its settings, by setting name.
+  // A setting fixed when the program is built (runtime: off) is one constant
+  // for the whole program, so its value replaces the default here;
+  // CodeValidator::findResourceErrors checks that domains agree on it. A
+  // runtime setting keeps its default here: each domain gets its own value
+  // when it starts (the domain table).
+  std::map<std::string, ASTNode> givenValues;
+  for (const auto &node : tree->getChildren()) {
+    if (!node || node->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    if (decl->getEntityType() != "domainSettings") {
+      continue;
+    }
+    for (const auto &property : decl->getProperties()) {
+      if (property && property->getValue() && property->getName() != "domain" &&
+          property->getName() != "meta") {
+        givenValues.emplace(
+            ResourcePlan::settingForProperty(property->getName()),
+            property->getValue());
+      }
+    }
+  }
+
   for (const auto &node : tree->getChildren()) {
     if (!node || node->getNodeType() != AST::Declaration) {
       continue;
@@ -1182,6 +1208,14 @@ void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
         });
     if (!configFound) {
       auto defaultVal = decl->getPropertyValue("default");
+      auto runtime = decl->getPropertyValue("runtime");
+      const bool isRuntime =
+          runtime && runtime->getNodeType() == AST::Switch &&
+          std::static_pointer_cast<ValueNode>(runtime)->getSwitchValue();
+      if (auto given = givenValues.find(decl->getName());
+          given != givenValues.end() && !isRuntime) {
+        defaultVal = given->second;
+      }
       if (!defaultVal) {
         continue;
       }
