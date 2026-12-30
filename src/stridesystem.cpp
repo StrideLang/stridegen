@@ -1176,12 +1176,27 @@ void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
     if (decl->getEntityType() != "domainSettings") {
       continue;
     }
-    for (const auto &property : decl->getProperties()) {
-      if (property && property->getValue() && property->getName() != "domain" &&
-          property->getName() != "meta") {
-        givenValues.emplace(
-            ResourcePlan::settingForProperty(property->getName()),
-            property->getValue());
+    // A test's settings change no constant: its tests share one build
+    if (auto domain = decl->getPropertyValue("domain")) {
+      auto named = ASTQuery::findDeclarationByName(
+          ResourceResolver::stripQualifier(ASTQuery::getNodeName(domain)), {},
+          tree);
+      if (named && named->getEntityType() == "functionTest") {
+        continue;
+      }
+    }
+    for (const auto &item : ResourceResolver::configurationItems(decl, tree)) {
+      if (item.name.empty()) {
+        continue;
+      }
+      if (item.kind.empty() || item.kind == "configurationOption") {
+        // A switch listed by itself: on
+        givenValues.emplace(item.name,
+                            std::make_shared<ValueNode>(
+                                true, decl->getFilename().c_str(),
+                                decl->getLine()));
+      } else if (item.value) {
+        givenValues.emplace(item.name, item.value);
       }
     }
   }

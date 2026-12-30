@@ -1714,62 +1714,57 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
     }
   }
 
-  // domainSettings and testConfiguration: each property names a setting of
-  // the domain's resources, and gives it a value the setting allows
+  // domainSettings: each item of its configuration names a setting of the
+  // domain's resources (or of a test's target and the resources the test
+  // requires), and gives it a value the setting allows
   {
     auto namesList = [](const std::vector<std::string> &names) {
       std::string out;
       for (const auto &name : names) {
-        out += (out.empty() ? "" : ", ") +
-               ResourcePlan::propertyForSetting(name);
+        out += (out.empty() ? "" : ", ") + name;
       }
       return out.empty() ? std::string("none") : out;
     };
-    auto settingsList = [&](const std::string &domain) {
-      auto it = plan.domainSettings.find(domain);
-      return namesList(it != plan.domainSettings.end()
-                           ? it->second
-                           : std::vector<std::string>());
-    };
-    // A testConfiguration's resources are resources of the program
-    for (const auto &[test, config] : plan.testConfigurations) {
-      for (const auto &[name, at] : config.resources) {
-        if (!plan.resources.count(name)) {
-          const ASTNode where = at ? at : ASTNode(config.at);
-          emitError(LangError::ConstraintFail, where,
-                    {test, where ? where->getFilename() : "",
-                     std::to_string(where ? where->getLine() : 0),
-                     "'" + name + "' is not a resource of this program"});
-        }
-      }
-    }
     auto number = [](double v) {
       std::ostringstream ss;
       ss << v;
       return ss.str();
     };
-    // Domain and setting -> where it was given; a build-time setting ->
-    // the value, as text, and the domain that gave it
+    // The resources a test requires are resources of the program
+    for (const auto &[test, settings] : plan.testSettings) {
+      for (const auto &[name, at] : settings.resources) {
+        if (!plan.resources.count(name) && at) {
+          emitError(LangError::ConstraintFail, at,
+                    {test, at->getFilename(), std::to_string(at->getLine()),
+                     "'" + name + "' is not a resource of this program"});
+        }
+      }
+    }
+    // Who and setting -> where it was given; a build-time setting -> the
+    // value, as text, and the domain that gave it
     std::map<std::pair<std::string, std::string>, ASTNode> givenAt;
     std::map<std::string, std::pair<std::string, std::string>> buildValues;
     for (const auto &entry : plan.settingValues) {
-      const ASTNode at = entry.value ? entry.value : ASTNode(entry.at);
+      const ASTNode at = entry.where ? entry.where : ASTNode(entry.at);
       const bool forTest = !entry.test.empty();
       auto fail = [&](const std::string &message) {
         emitError(LangError::ConstraintFail, at,
-                  {forTest    ? entry.test
-                   : entry.at ? entry.at->getName()
-                              : entry.property,
+                  {entry.at ? entry.at->getName() : entry.written,
                    at ? at->getFilename() : "",
                    std::to_string(at ? at->getLine() : 0), message});
       };
+      if (entry.name.empty()) {
+        fail("'" + entry.written +
+             "' is not a setting (a resourceConfiguration)");
+        continue;
+      }
       if (forTest && entry.domain.empty()) {
-        fail("'" + entry.property + "' is a setting for the test's target, "
-             "and '" + entry.test + "' has no target domain");
+        fail("'" + entry.test + "' has no target domain to give '" +
+             entry.name + "'");
         continue;
       }
       if (entry.domain.empty() || !allDomains.count(entry.domain)) {
-        fail("'" + entry.domain + "' is not a domain of this program");
+        fail("'" + entry.domain + "' is not a domain or test of this program");
         continue;
       }
       if (!forTest && !plan.isActive(entry.domain)) {
@@ -1777,50 +1772,60 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
              "', so its settings are not used");
         continue;
       }
-      if (forTest) {
-        const auto &names = plan.testConfigurations[entry.test].settings;
-        if (std::find(names.begin(), names.end(), entry.name) ==
-            names.end()) {
-          fail("'" + entry.property + "' is not a setting '" + entry.test +
-               "' can give '" + entry.domain + "'. Its settings: " +
-               namesList(names) +
-               ". The configuration's resources can add a resource that has "
-               "it");
-          continue;
-        }
-      } else {
-        const auto &names = plan.domainSettings[entry.domain];
-        if (std::find(names.begin(), names.end(), entry.name) ==
-            names.end()) {
-          fail("'" + entry.property + "' is not a setting of '" +
-               entry.domain + "'. Its settings: " +
-               settingsList(entry.domain));
-          continue;
-        }
+      const std::string who = forTest ? entry.test : entry.domain;
+      const auto &names = forTest ? plan.testSettings[entry.test].settings
+                                  : plan.domainSettings[entry.domain];
+      if (std::find(names.begin(), names.end(), entry.name) == names.end()) {
+        fail("'" + entry.name + "' is not a setting of '" + who +
+             "'. Its settings: " + namesList(names) +
+             (forTest ? ". The test can require a resource that has it"
+                      : ""));
+        continue;
       }
-      const std::string givenTo =
-          forTest ? "test " + entry.test : entry.domain;
-      if (!givenAt.emplace(std::make_pair(givenTo, entry.name), at).second) {
-        fail("'" + entry.property + "' of '" +
-             (forTest ? entry.test : entry.domain) +
-             "' is given more than once");
+      if (!givenAt.emplace(std::make_pair(who, entry.name), at).second) {
+        fail("'" + entry.name + "' of '" + who + "' is given more than once");
         continue;
       }
       auto config = plan.settingDecls[entry.name];
-      const auto type = entry.value ? entry.value->getNodeType() : AST::None;
       const bool isSwitch = ResourceResolver::isSwitchSetting(config);
+      const bool listed =
+          entry.kind.empty() || entry.kind == "configurationOption";
+      const auto type = entry.value ? entry.value->getNodeType() : AST::None;
       double value = 0;
-      if (isSwitch && type == AST::Switch) {
+      if (listed) {
+        if (!isSwitch) {
+          fail("'" + entry.name +
+               "' takes a number: give it with configurationValue { option: " +
+               entry.name + " value: ... }");
+          continue;
+        }
+        value = 1.0;
+      } else if (entry.kind == "configurationSwitch") {
+        if (!isSwitch) {
+          fail("'" + entry.name +
+               "' takes a number: give it with configurationValue");
+          continue;
+        }
+        if (type != AST::Switch) {
+          fail("'" + entry.name + "' needs on or off written in place");
+          continue;
+        }
         value = std::static_pointer_cast<ValueNode>(entry.value)
                         ->getSwitchValue()
                     ? 1.0
                     : 0.0;
-      } else if (!isSwitch && (type == AST::Int || type == AST::Real)) {
-        value = std::static_pointer_cast<ValueNode>(entry.value)->toReal();
       } else {
-        fail("'" + entry.property + "' needs " +
-             (isSwitch ? "on or off" : "a number") + " written in place");
-        continue;
+        if (isSwitch) {
+          fail("'" + entry.name +
+               "' is a switch: list it by itself for on, or give it with "
+               "configurationSwitch");
+          continue;
+        }
+        if (type != AST::Int && type != AST::Real) {
+          fail("'" + entry.name + "' needs a number written in place");
+          continue;
+        }
+        value = std::static_pointer_cast<ValueNode>(entry.value)->toReal();
       }
       std::vector<double> allowed;
       if (auto values = config ? config->getPropertyValue("possibleValues")
@@ -1838,7 +1843,7 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
         for (double v : allowed) {
           list += (list.empty() ? "" : ", ") + number(v);
         }
-        fail("'" + entry.property + "' cannot be " + number(value) +
+        fail("'" + entry.name + "' cannot be " + number(value) +
              ". It can be: " + list);
         continue;
       }
@@ -1850,25 +1855,25 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
                  : std::nan("");
       if ((!std::isnan(minimum) && value < minimum) ||
           (!std::isnan(maximum) && value > maximum)) {
-        fail("'" + entry.property + "' cannot be " + number(value) +
+        fail("'" + entry.name + "' cannot be " + number(value) +
              ". It can be from " + number(minimum) + " to " + number(maximum));
         continue;
       }
       // A setting fixed when the program is built is one value for the
-      // whole program
+      // whole program, and for all its tests
       auto runtime = config ? config->getPropertyValue("runtime") : nullptr;
       const bool isRuntime =
           runtime && runtime->getNodeType() == AST::Switch &&
           std::static_pointer_cast<ValueNode>(runtime)->getSwitchValue();
       if (!isRuntime && forTest) {
-        fail("'" + entry.property +
+        fail("'" + entry.name +
              "' is fixed when the program is built, so a test cannot change "
              "it: its tests share one build");
       } else if (!isRuntime) {
         auto [it, inserted] = buildValues.emplace(
             entry.name, std::make_pair(number(value), entry.domain));
         if (!inserted && it->second.first != number(value)) {
-          fail("'" + entry.property +
+          fail("'" + entry.name +
                "' is fixed when the program is built, so it has one value "
                "for the whole program: '" +
                it->second.second + "' gives it " + it->second.first);
