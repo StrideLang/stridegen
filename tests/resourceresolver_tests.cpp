@@ -227,12 +227,12 @@ const char *kTimerProgram =
 } // namespace
 
 // A runtime setting a domainSettings gives: the domain starts with that
-// value, and the declaration passes the schema (openProperties)
+// value, and the declaration passes the schema
 TEST(DomainSettings, RuntimeSettingValue) {
   auto r = resolveDesktop(std::string(kTimerProgram) + R"(
 domainSettings TimerSettings {
     domain: PlatformTimerDomain
-    configuration: [
+    options: [
         configurationValue { option: _TimerRate value: 250 }
     ]
 }
@@ -271,7 +271,7 @@ TEST(DomainSettings, BuildTimeSettingValue) {
   auto r = resolveDesktop(std::string(kAudioProgram) + R"(
 domainSettings AudioSettings {
     domain: PlatformAudioBlockDomain
-    configuration: [
+    options: [
         configurationValue { option: _AudioBlockSize value: 128 },
         configurationValue { option: _AudioBufferSize value: 512 }
     ]
@@ -309,19 +309,19 @@ TEST(DomainSettings, Errors) {
   auto r = resolveDesktop(std::string(kTimerProgram) + R"(
 domainSettings NotItsSetting {
     domain: PlatformTimerDomain
-    configuration: [
+    options: [
         configurationValue { option: _AudioBufferSize value: 512 }
     ]
 }
 domainSettings OutOfRange {
     domain: PlatformTimerDomain
-    configuration: [
+    options: [
         configurationValue { option: _TimerRate value: 0 }
     ]
 }
 domainSettings NotAllowed {
     domain: PlatformAudioBlockDomain
-    configuration: [
+    options: [
         configurationValue { option: _AudioBlockSize value: 100 }
     ]
 }
@@ -351,20 +351,46 @@ domainSettings NotAllowed {
 
 }
 
-// An item names a setting: a resourceConfiguration, or an option of one
-TEST(DomainSettings, ItemMustNameASetting) {
+// Only options are listed: not another entity, nor a setting itself, and the
+// base type gives no value
+TEST(DomainSettings, ItemMustBeAnOption) {
   auto r = resolveDesktop(std::string(kTimerProgram) + R"(
+domainSettings NotAnOption {
+    domain: PlatformTimerDomain
+    options: [ T ]
+}
+domainSettings FlagListed {
+    domain: PlatformTimerDomain
+    options: [ _FlushDenormals ]
+}
+domainSettings RateListed {
+    domain: PlatformTimerDomain
+    options: [ _TimerRate ]
+}
 domainSettings NotASetting {
     domain: PlatformTimerDomain
-    configuration: [ T ]
+    options: [ configurationValue { option: T value: 1 } ]
+}
+domainSettings NoValue {
+    domain: PlatformTimerDomain
+    options: [ configurationOption { option: _TimerRate } ]
 }
 )",
                           "temp_domainsettings_notasetting.stride");
   ASSERT_NE(r.tree, nullptr);
-  auto messages = settingsErrors(r.errors, "NotASetting");
-  ASSERT_EQ(messages.size(), 1u);
-  EXPECT_NE(messages[0].find("'T' is not a setting"), std::string::npos)
-      << messages[0];
+  const std::pair<const char *, const char *> expected[] = {
+      {"NotAnOption", "'T' is not an option"},
+      {"FlagListed", "'_FlushDenormals' is a setting, not an option. Give it "
+                     "with configurationFlag { option: _FlushDenormals }"},
+      {"RateListed", "'_TimerRate' is a setting, not an option. Give it with "
+                     "configurationValue { option: _TimerRate"},
+      {"NotASetting", "'T' is not a setting"},
+      {"NoValue", "A configurationOption gives '_TimerRate' no value"}};
+  for (const auto &[name, message] : expected) {
+    auto messages = settingsErrors(r.errors, name);
+    ASSERT_EQ(messages.size(), 1u) << name;
+    EXPECT_NE(messages[0].find(message), std::string::npos) << messages[0];
+  }
 }
 
 // An option can be declared once, named, and listed by name
@@ -376,7 +402,7 @@ configurationValue FastTimer {
 }
 domainSettings TimerSettings {
     domain: PlatformTimerDomain
-    configuration: [ FastTimer ]
+    options: [ FastTimer ]
 }
 )",
                           "temp_domainsettings_named.stride");
@@ -402,7 +428,7 @@ TEST(DomainSettings, DoNotActivateTheDomain) {
   auto r = resolveDesktop(std::string(kTimerProgram) + R"(
 domainSettings AudioSettings {
     domain: PlatformAudioBlockDomain
-    configuration: [
+    options: [
         configurationValue { option: _AudioBufferSize value: 512 }
     ]
 }
@@ -421,7 +447,7 @@ TEST(DomainSettings, ValueNotInPossibleValues) {
   auto r = resolveDesktop(std::string(kAudioProgram) + R"(
 domainSettings AudioSettings {
     domain: PlatformAudioBlockDomain
-    configuration: [
+    options: [
         configurationValue { option: _AudioBlockSize value: 100 }
     ]
 }
@@ -440,13 +466,13 @@ TEST(DomainSettings, GivenTwice) {
   auto r = resolveDesktop(std::string(kTimerProgram) + R"(
 domainSettings First {
     domain: PlatformTimerDomain
-    configuration: [
+    options: [
         configurationValue { option: _TimerRate value: 250 }
     ]
 }
 domainSettings Second {
     domain: PlatformTimerDomain
-    configuration: [
+    options: [
         configurationValue { option: _TimerRate value: 500 }
     ]
 }
@@ -468,7 +494,7 @@ A + 1.0 >> A;
 
 domainSettings AudioSettings {
     domain: PlatformAudioDomain
-    configuration: [
+    options: [
         configurationValue { option: _AudioBufferSize value: 512 },
         configurationValue { option: _AudioBlockSize value: 128 }
     ]
@@ -499,11 +525,11 @@ A + 1.0 >> A;
 
 domainSettings LoopSettings {
     domain: PlatformLoopDomain
-    configuration: [ _FlushDenormals ]
+    options: [ FlushDenormals ]
 }
 domainSettings AudioSettings {
     domain: PlatformAudioDomain
-    configuration: [
+    options: [
         configurationSwitch { option: _FlushDenormals value: on }
     ]
 }
@@ -539,33 +565,55 @@ domainSettings AudioSettings {
   EXPECT_TRUE(given);
 }
 
-// A switch setting is listed or given with configurationSwitch, a number
-// setting is given with configurationValue
-TEST(DomainSettings, SwitchAndNumberValues) {
+// The type fixes that a platformFlag is a switch that can change at run time
+TEST(DomainSettings, FlagTypeIsFixed) {
   auto r = resolveDesktop(std::string(kTimerProgram) + R"(
+platformFlag _BuildFlag { name: "Build flag" runtime: off }
+)",
+                          "temp_domainsettings_flagtype.stride");
+  ASSERT_NE(r.tree, nullptr);
+  auto messages = settingsErrors(r.errors, "_BuildFlag");
+  ASSERT_EQ(messages.size(), 1u);
+  EXPECT_NE(messages[0].find("always a Switch with runtime: on"),
+            std::string::npos)
+      << messages[0];
+}
+
+// Each kind of setting takes its kind of option
+TEST(DomainSettings, OptionMustFitTheSetting) {
+  auto r = resolveDesktop(std::string(kTimerProgram) + kAudioProgram + R"(
 domainSettings FlushAsNumber {
     domain: PlatformTimerDomain
-    configuration: [
+    options: [
         configurationValue { option: _FlushDenormals value: 1 }
     ]
 }
-domainSettings RateListed {
+domainSettings RateAsFlag {
     domain: PlatformTimerDomain
-    configuration: [
-        _TimerRate
-    ]
+    options: [ configurationFlag { option: _TimerRate } ]
+}
+domainSettings SizeAsSwitch {
+    domain: PlatformAudioBlockDomain
+    options: [ configurationSwitch { option: _AudioBufferSize value: on } ]
 }
 )",
                           "temp_domainsettings_switch.stride");
   ASSERT_NE(r.tree, nullptr);
   auto flush = settingsErrors(r.errors, "FlushAsNumber");
   ASSERT_EQ(flush.size(), 1u);
-  EXPECT_NE(flush[0].find("'_FlushDenormals' is a switch: list it by itself"),
+  EXPECT_NE(flush[0].find("'_FlushDenormals' is on or off. Give it with "
+                          "configurationFlag"),
             std::string::npos)
       << flush[0];
-  auto rate = settingsErrors(r.errors, "RateListed");
+  auto flag = settingsErrors(r.errors, "RateAsFlag");
+  ASSERT_EQ(flag.size(), 1u);
+  EXPECT_NE(flag[0].find("'_TimerRate' is not a platformFlag. Give it with "
+                         "configurationValue"),
+            std::string::npos)
+      << flag[0];
+  auto rate = settingsErrors(r.errors, "SizeAsSwitch");
   ASSERT_EQ(rate.size(), 1u);
-  EXPECT_NE(rate[0].find("'_TimerRate' takes a number: give it with "
+  EXPECT_NE(rate[0].find("'_AudioBufferSize' takes a number. Give it with "
                          "configurationValue"),
             std::string::npos)
       << rate[0];
@@ -624,11 +672,11 @@ functionTest PlainTest {
 }
 domainSettings HostTestSettings {
     domain: HostTest
-    configuration: [ _FlushDenormals ]
+    options: [ FlushDenormals ]
 }
 domainSettings InTimerTestSettings {
     domain: InTimerTest
-    configuration: [
+    options: [
         configurationSwitch { option: _FlushDenormals value: off },
         configurationValue { option: _TimerRate value: 500 }
     ]
@@ -698,11 +746,11 @@ functionTest BuildTime {
 }
 domainSettings NoSettingSettings {
     domain: NoSetting
-    configuration: [ _FlushDenormals ]
+    options: [ FlushDenormals ]
 }
 domainSettings BuildTimeSettings {
     domain: BuildTime
-    configuration: [
+    options: [
         configurationValue { option: _AudioBlockSize value: 128 }
     ]
 }

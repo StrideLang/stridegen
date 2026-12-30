@@ -1714,7 +1714,7 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
     }
   }
 
-  // domainSettings: each item of its configuration names a setting of the
+  // domainSettings: each of its options names a setting of the
   // domain's resources (or of a test's target and the resources the test
   // requires), and gives it a value the setting allows
   {
@@ -1740,6 +1740,23 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
         }
       }
     }
+    // A platformFlag is a switch that can change at run time. The system turns
+    // its declaration into a constant, so the schema's check does not see it
+    for (const auto &[name, flag] : plan.settingDecls) {
+      if (!flag || flag->getEntityType() != "platformFlag") {
+        continue;
+      }
+      auto runtime = flag->getPropertyValue("runtime");
+      if (!ResourceResolver::isSwitchSetting(flag) || !runtime ||
+          runtime->getNodeType() != AST::Switch ||
+          !std::static_pointer_cast<ValueNode>(runtime)->getSwitchValue()) {
+        emitError(LangError::ConstraintFail, flag,
+                  {name, flag->getFilename(), std::to_string(flag->getLine()),
+                   "A platformFlag is always a Switch with runtime: on. "
+                   "Declare another kind of setting as a "
+                   "resourceConfiguration"});
+      }
+    }
     // Who and setting -> where it was given; a build-time setting -> the
     // value, as text, and the domain that gave it
     std::map<std::pair<std::string, std::string>, ASTNode> givenAt;
@@ -1753,6 +1770,27 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
                    at ? at->getFilename() : "",
                    std::to_string(at ? at->getLine() : 0), message});
       };
+      auto config =
+          entry.name.empty() ? nullptr : plan.settingDecls[entry.name];
+      const bool isSwitch = ResourceResolver::isSwitchSetting(config);
+      const bool isFlag = config && config->getEntityType() == "platformFlag";
+      // The option that gives this setting a value
+      const std::string howTo =
+          isFlag     ? "configurationFlag { option: " + entry.name + " }"
+          : isSwitch ? "configurationSwitch { option: " + entry.name +
+                           " value: on }"
+                     : "configurationValue { option: " + entry.name +
+                           " value: ... }";
+      if (entry.kind.empty()) {
+        // Only options give values, so nothing else can be listed
+        fail(entry.name.empty()
+                 ? "'" + entry.written +
+                       "' is not an option. List a configurationFlag, "
+                       "configurationSwitch or configurationValue"
+                 : "'" + entry.name +
+                       "' is a setting, not an option. Give it with " + howTo);
+        continue;
+      }
       if (entry.name.empty()) {
         fail("'" + entry.written +
              "' is not a setting (a resourceConfiguration)");
@@ -1786,24 +1824,24 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
         fail("'" + entry.name + "' of '" + who + "' is given more than once");
         continue;
       }
-      auto config = plan.settingDecls[entry.name];
-      const bool isSwitch = ResourceResolver::isSwitchSetting(config);
-      const bool listed =
-          entry.kind.empty() || entry.kind == "configurationOption";
       const auto type = entry.value ? entry.value->getNodeType() : AST::None;
       double value = 0;
-      if (listed) {
-        if (!isSwitch) {
-          fail("'" + entry.name +
-               "' takes a number: give it with configurationValue { option: " +
-               entry.name + " value: ... }");
+      if (entry.kind == "configurationOption") {
+        fail("A configurationOption gives '" + entry.name +
+             "' no value. Give it with " + howTo);
+        continue;
+      }
+      if (entry.kind == "configurationFlag") {
+        if (!isFlag) {
+          fail("'" + entry.name + "' is not a platformFlag. Give it with " +
+               howTo);
           continue;
         }
         value = 1.0;
       } else if (entry.kind == "configurationSwitch") {
         if (!isSwitch) {
           fail("'" + entry.name +
-               "' takes a number: give it with configurationValue");
+               "' takes a number. Give it with " + howTo);
           continue;
         }
         if (type != AST::Switch) {
@@ -1816,9 +1854,7 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
                     : 0.0;
       } else {
         if (isSwitch) {
-          fail("'" + entry.name +
-               "' is a switch: list it by itself for on, or give it with "
-               "configurationSwitch");
+          fail("'" + entry.name + "' is on or off. Give it with " + howTo);
           continue;
         }
         if (type != AST::Int && type != AST::Real) {

@@ -1185,12 +1185,11 @@ void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
         continue;
       }
     }
-    for (const auto &item : ResourceResolver::configurationItems(decl, tree)) {
+    for (const auto &item : ResourceResolver::optionItems(decl, tree)) {
       if (item.name.empty()) {
         continue;
       }
-      if (item.kind.empty() || item.kind == "configurationOption") {
-        // A switch listed by itself: on
+      if (item.kind == "configurationFlag") {
         givenValues.emplace(item.name,
                             std::make_shared<ValueNode>(
                                 true, decl->getFilename().c_str(),
@@ -1206,7 +1205,7 @@ void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
       continue;
     }
     auto decl = std::static_pointer_cast<DeclarationNode>(node);
-    if (decl->getEntityType() != "resourceConfiguration") {
+    if (!ResourceResolver::isSettingType(decl->getEntityType())) {
       continue;
     }
     std::string framework;
@@ -1277,7 +1276,7 @@ void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
               std::static_pointer_cast<ValueNode>(fwNode)->getStringValue();
         }
         if (childFw == fwName) {
-          if (childDecl->getEntityType() == "resourceConfiguration" &&
+          if (ResourceResolver::isSettingType(childDecl->getEntityType()) &&
               !configEntry->getCompilerProperty("resourceConfiguration")) {
             configEntry->setCompilerProperty("resourceConfiguration",
                                              childDecl);

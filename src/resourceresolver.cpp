@@ -226,7 +226,7 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
       plan.gpioPins.push_back(decl);
     } else if (et == "nativeDependency") {
       nativeDecls[decl->getName()] = decl;
-    } else if (et == "resourceConfiguration") {
+    } else if (isSettingType(et)) {
       configDecls[decl->getName()] = decl;
     } else if (auto original = decl->getCompilerProperty("resourceConfiguration");
                original && original->getNodeType() == AST::Declaration) {
@@ -283,9 +283,7 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
           decl->getEntityType() != "gameDefinition" &&
           decl->getEntityType() != "domainSettings" &&
           decl->getEntityType() != "functionTest" &&
-          decl->getEntityType() != "configurationOption" &&
-          decl->getEntityType() != "configurationSwitch" &&
-          decl->getEntityType() != "configurationValue" &&
+          !isOptionType(decl->getEntityType()) &&
           !decl->getCompilerProperty("framework")) {
         std::string d =
             stripQualifier(CodeAnalysis::getNodeDomainName(decl, {}, tree));
@@ -607,7 +605,7 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
       test = &plan.testSettings[testName];
       domain = test->domain;
     }
-    for (auto entry : configurationItems(decl, tree)) {
+    for (auto entry : optionItems(decl, tree)) {
       entry.domain = domain;
       entry.test = testName;
       plan.settingValues.push_back(entry);
@@ -616,8 +614,8 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
       }
       // The value it gives, when it is one CodeValidator accepts the form of
       double value = 0;
-      if (entry.kind.empty() || entry.kind == "configurationOption") {
-        value = 1.0; // a switch listed by itself: on
+      if (entry.kind == "configurationFlag") {
+        value = 1.0;
       } else if (entry.value && entry.value->getNodeType() == AST::Switch) {
         value = std::static_pointer_cast<ValueNode>(entry.value)
                         ->getSwitchValue()
@@ -648,17 +646,24 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
   return plan;
 }
 
-std::vector<ResourcePlan::SettingValue> ResourceResolver::configurationItems(
+bool ResourceResolver::isSettingType(const std::string &entityType) {
+  return entityType == "resourceConfiguration" || entityType == "platformFlag";
+}
+
+bool ResourceResolver::isOptionType(const std::string &entityType) {
+  return entityType == "configurationOption" ||
+         entityType == "configurationFlag" ||
+         entityType == "configurationSwitch" ||
+         entityType == "configurationValue";
+}
+
+std::vector<ResourcePlan::SettingValue> ResourceResolver::optionItems(
     const std::shared_ptr<DeclarationNode> &settings, const ASTNode &tree) {
   std::vector<ResourcePlan::SettingValue> items;
-  auto list = settings ? settings->getPropertyValue("configuration") : nullptr;
+  auto list = settings ? settings->getPropertyValue("options") : nullptr;
   if (!list || list->getNodeType() != AST::List) {
     return items;
   }
-  auto isOptionType = [](const std::string &type) {
-    return type == "configurationOption" || type == "configurationSwitch" ||
-           type == "configurationValue";
-  };
   // A top-level declaration by name
   auto findDecl = [&](const std::string &name)
       -> std::shared_ptr<DeclarationNode> {
@@ -682,7 +687,7 @@ std::vector<ResourcePlan::SettingValue> ResourceResolver::configurationItems(
     if (auto origin = node->getCompilerProperty("resolvedFrom");
         origin && origin->getNodeType() == AST::Declaration) {
       auto decl = std::static_pointer_cast<DeclarationNode>(origin);
-      if (decl->getEntityType() == "resourceConfiguration" ||
+      if (isSettingType(decl->getEntityType()) ||
           decl->getCompilerProperty("resourceConfiguration")) {
         return decl->getName();
       }
@@ -695,7 +700,7 @@ std::vector<ResourcePlan::SettingValue> ResourceResolver::configurationItems(
                                                  : std::string();
     name = stripQualifier(name);
     auto decl = findDecl(name);
-    if (decl && (decl->getEntityType() == "resourceConfiguration" ||
+    if (decl && (isSettingType(decl->getEntityType()) ||
                  decl->getCompilerProperty("resourceConfiguration"))) {
       return name;
     }

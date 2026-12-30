@@ -112,7 +112,7 @@ struct ResourcePlan {
   // resource order
   std::map<std::string, std::vector<std::string>> domainSettings;
 
-  // An item of a domainSettings' configuration: a value for one of the
+  // An item of a domainSettings' options: a value for one of the
   // settings of a domain, or of a test's target
   struct SettingValue {
     std::string domain; // the domain the settings name, or the test's target
@@ -120,10 +120,11 @@ struct ResourcePlan {
     std::string name;   // the setting, e.g. _AudioBufferSize; empty when the
                         // item names none
     std::string written; // the item as written, for messages
-    // The option type that gives the value (configurationSwitch,
-    // configurationValue), or empty for a setting listed by itself
+    // The option type that gives the value (configurationFlag,
+    // configurationSwitch, configurationValue), or empty for an item that is
+    // not an option (an error)
     std::string kind;
-    ASTNode value; // the value given; none for a setting listed by itself
+    ASTNode value; // the value given; none for a configurationFlag
     ASTNode where; // the item
     std::shared_ptr<DeclarationNode> at; // the domainSettings
   };
@@ -170,15 +171,20 @@ public:
   // A String property's value, or empty
   static std::string stringProperty(const std::shared_ptr<DeclarationNode> &decl,
                                     const std::string &propName);
-  // An Int or Real property's value, or NaN
-  // The items of a domainSettings' configuration, without domain or test
-  // (the setting each names, how, and the value it gives). Works before and
-  // after the system turns resourceConfigurations into constants
+  // Whether an entity type declares a setting (resourceConfiguration, or
+  // platformFlag, built on it) or gives one a value (configurationOption and
+  // the types built on it)
+  static bool isSettingType(const std::string &entityType);
+  static bool isOptionType(const std::string &entityType);
+  // The items of a domainSettings' options, without domain or test (the
+  // setting each names, how, and the value it gives). Works before and after
+  // the system turns resourceConfigurations into constants
   static std::vector<ResourcePlan::SettingValue>
-  configurationItems(const std::shared_ptr<DeclarationNode> &settings,
-                     const ASTNode &tree);
+  optionItems(const std::shared_ptr<DeclarationNode> &settings,
+              const ASTNode &tree);
   // A resourceConfiguration whose type is Switch (on/off, 1/0 at run time)
   static bool isSwitchSetting(const std::shared_ptr<DeclarationNode> &config);
+  // An Int or Real property's value, or NaN
   static double numberProperty(const std::shared_ptr<DeclarationNode> &decl,
                                const std::string &propName);
 };
