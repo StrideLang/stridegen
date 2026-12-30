@@ -1714,20 +1714,35 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
     }
   }
 
-  // domainSettings: each property names a setting of the domain's
-  // resources, and gives it a value the setting allows
+  // domainSettings and testConfiguration: each property names a setting of
+  // the domain's resources, and gives it a value the setting allows
   {
-    auto settingsList = [&](const std::string &domain) {
+    auto namesList = [](const std::vector<std::string> &names) {
       std::string out;
-      auto it = plan.domainSettings.find(domain);
-      if (it != plan.domainSettings.end()) {
-        for (const auto &name : it->second) {
-          out += (out.empty() ? "" : ", ") +
-                 ResourcePlan::propertyForSetting(name);
-        }
+      for (const auto &name : names) {
+        out += (out.empty() ? "" : ", ") +
+               ResourcePlan::propertyForSetting(name);
       }
       return out.empty() ? std::string("none") : out;
     };
+    auto settingsList = [&](const std::string &domain) {
+      auto it = plan.domainSettings.find(domain);
+      return namesList(it != plan.domainSettings.end()
+                           ? it->second
+                           : std::vector<std::string>());
+    };
+    // A testConfiguration's resources are resources of the program
+    for (const auto &[test, config] : plan.testConfigurations) {
+      for (const auto &[name, at] : config.resources) {
+        if (!plan.resources.count(name)) {
+          const ASTNode where = at ? at : ASTNode(config.at);
+          emitError(LangError::ConstraintFail, where,
+                    {test, where ? where->getFilename() : "",
+                     std::to_string(where ? where->getLine() : 0),
+                     "'" + name + "' is not a resource of this program"});
+        }
+      }
+    }
     auto number = [](double v) {
       std::ostringstream ss;
       ss << v;
@@ -1739,30 +1754,55 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
     std::map<std::string, std::pair<std::string, std::string>> buildValues;
     for (const auto &entry : plan.settingValues) {
       const ASTNode at = entry.value ? entry.value : ASTNode(entry.at);
+      const bool forTest = !entry.test.empty();
       auto fail = [&](const std::string &message) {
         emitError(LangError::ConstraintFail, at,
-                  {entry.at ? entry.at->getName() : entry.property,
+                  {forTest    ? entry.test
+                   : entry.at ? entry.at->getName()
+                              : entry.property,
                    at ? at->getFilename() : "",
                    std::to_string(at ? at->getLine() : 0), message});
       };
+      if (forTest && entry.domain.empty()) {
+        fail("'" + entry.property + "' is a setting for the test's target, "
+             "and '" + entry.test + "' has no target domain");
+        continue;
+      }
       if (entry.domain.empty() || !allDomains.count(entry.domain)) {
         fail("'" + entry.domain + "' is not a domain of this program");
         continue;
       }
-      if (!plan.isActive(entry.domain)) {
+      if (!forTest && !plan.isActive(entry.domain)) {
         fail("Nothing runs in '" + entry.domain +
              "', so its settings are not used");
         continue;
       }
-      const auto &names = plan.domainSettings[entry.domain];
-      if (std::find(names.begin(), names.end(), entry.name) == names.end()) {
-        fail("'" + entry.property + "' is not a setting of '" + entry.domain +
-             "'. Its settings: " + settingsList(entry.domain));
-        continue;
+      if (forTest) {
+        const auto &names = plan.testConfigurations[entry.test].settings;
+        if (std::find(names.begin(), names.end(), entry.name) ==
+            names.end()) {
+          fail("'" + entry.property + "' is not a setting '" + entry.test +
+               "' can give '" + entry.domain + "'. Its settings: " +
+               namesList(names) +
+               ". The configuration's resources can add a resource that has "
+               "it");
+          continue;
+        }
+      } else {
+        const auto &names = plan.domainSettings[entry.domain];
+        if (std::find(names.begin(), names.end(), entry.name) ==
+            names.end()) {
+          fail("'" + entry.property + "' is not a setting of '" +
+               entry.domain + "'. Its settings: " +
+               settingsList(entry.domain));
+          continue;
+        }
       }
-      if (!givenAt.emplace(std::make_pair(entry.domain, entry.name), at)
-               .second) {
-        fail("'" + entry.property + "' of '" + entry.domain +
+      const std::string givenTo =
+          forTest ? "test " + entry.test : entry.domain;
+      if (!givenAt.emplace(std::make_pair(givenTo, entry.name), at).second) {
+        fail("'" + entry.property + "' of '" +
+             (forTest ? entry.test : entry.domain) +
              "' is given more than once");
         continue;
       }
@@ -1820,7 +1860,11 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
       const bool isRuntime =
           runtime && runtime->getNodeType() == AST::Switch &&
           std::static_pointer_cast<ValueNode>(runtime)->getSwitchValue();
-      if (!isRuntime) {
+      if (!isRuntime && forTest) {
+        fail("'" + entry.property +
+             "' is fixed when the program is built, so a test cannot change "
+             "it: its tests share one build");
+      } else if (!isRuntime) {
         auto [it, inserted] = buildValues.emplace(
             entry.name, std::make_pair(number(value), entry.domain));
         if (!inserted && it->second.first != number(value)) {

@@ -112,15 +112,34 @@ struct ResourcePlan {
   // resource order
   std::map<std::string, std::vector<std::string>> domainSettings;
 
-  // A property of a domainSettings: a value for one of a domain's settings
+  // A property of a domainSettings or a testConfiguration: a value for one
+  // of a domain's settings
   struct SettingValue {
-    std::string domain;   // the domain it names
+    std::string domain;   // the domain it names (a test's target)
+    std::string test;     // the functionTest it runs, for a testConfiguration
     std::string property; // as written, e.g. audioBufferSize
     std::string name;     // the setting that spells, e.g. _AudioBufferSize
     ASTNode value;
     std::shared_ptr<DeclarationNode> at; // the domainSettings
   };
   std::vector<SettingValue> settingValues; // program order
+
+  // How a functionTest runs its target (its configuration)
+  struct TestConfiguration {
+    std::string domain; // the target
+    // Resources the configuration gives the target, for their settings
+    std::vector<std::pair<std::string, ASTNode>> resources;
+    // The settings the test can give: those of the resources the target
+    // holds, its own and those of the domains it runs inside, then those of
+    // resources
+    std::vector<std::string> settings;
+    // The values it gives that are on or off or a number, in order: setting
+    // name, value (1 or 0 for a Switch). CodeValidator checks the rest
+    std::vector<std::pair<std::string, double>> values;
+    std::shared_ptr<DeclarationNode> at; // the testConfiguration
+  };
+  // functionTest name -> its configuration, for tests that give one
+  std::map<std::string, TestConfiguration> testConfigurations;
 
   // The setting a domainSettings property names: audioBufferSize is
   // _AudioBufferSize, and the reverse

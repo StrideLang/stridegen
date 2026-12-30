@@ -510,3 +510,156 @@ domainSettings RateAsSwitch {
   EXPECT_NE(rate[0].find("'timerRate' needs a number"), std::string::npos)
       << rate[0];
 }
+
+namespace {
+
+// A domain only a host steps, and a domain that runs inside the timer
+const char *kTestDomains = R"(
+_domainDefinition HostDom {
+    framework: _DesktopFramework
+    rate: 1000
+    substitutions: []
+    domainIncludes: []
+    inputs: [ signal HostIn { domain: HostDom type: Real } ]
+    outputs: [ signal HostOut { domain: HostDom type: Real } ]
+    domainFunctionCode: ''
+}
+HostIn * 0.5 >> HostOut;
+
+_domainDefinition InTimerDom {
+    framework: _DesktopFramework
+    parentDomain: PlatformTimerDomain
+    substitutions: []
+    domainIncludes: []
+    inputs: [ signal InTimerIn { domain: InTimerDom type: Real } ]
+    outputs: [ signal InTimerOut { domain: InTimerDom type: Real } ]
+    domainFunctionCode: ''
+}
+InTimerIn * 0.5 >> InTimerOut;
+)";
+
+} // namespace
+
+// A test's configuration can give the settings of the resources its target
+// holds, those of the domains it runs inside, and those of the resources it
+// lists; it changes nothing the domains start with
+TEST(TestConfiguration, SettingsOfTargetAndResources) {
+  auto r = resolveDesktop(std::string(kTimerProgram) + kTestDomains + R"(
+testConfiguration Flushed {
+    resources: [_MainThread]
+    flushDenormals: on
+}
+functionTest HostTest {
+    target: HostDom
+    configuration: Flushed
+    prepare: []
+    validate: []
+}
+functionTest InTimerTest {
+    target: InTimerDom
+    configuration: testConfiguration { flushDenormals: off timerRate: 500 }
+    prepare: []
+    validate: []
+}
+functionTest PlainTest {
+    target: HostDom
+    prepare: []
+    validate: []
+}
+)",
+                          "temp_testconfiguration.stride");
+  ASSERT_NE(r.tree, nullptr);
+  for (const auto &error : r.errors) {
+    ADD_FAILURE() << error.getErrorText();
+  }
+  EXPECT_FALSE(r.plan.testConfigurations.count("PlainTest"));
+
+  auto host = r.plan.testConfigurations.find("HostTest");
+  ASSERT_NE(host, r.plan.testConfigurations.end());
+  EXPECT_EQ(host->second.domain, "HostDom");
+  ASSERT_EQ(host->second.resources.size(), 1u);
+  EXPECT_EQ(host->second.resources[0].first, "_MainThread");
+  EXPECT_NE(std::find(host->second.settings.begin(),
+                      host->second.settings.end(), "_FlushDenormals"),
+            host->second.settings.end());
+  ASSERT_EQ(host->second.values.size(), 1u);
+  EXPECT_EQ(host->second.values[0].first, "_FlushDenormals");
+  EXPECT_DOUBLE_EQ(host->second.values[0].second, 1.0);
+
+  // The timer's settings reach the domain that runs inside it
+  auto inTimer = r.plan.testConfigurations.find("InTimerTest");
+  ASSERT_NE(inTimer, r.plan.testConfigurations.end());
+  EXPECT_TRUE(inTimer->second.resources.empty());
+  ASSERT_EQ(inTimer->second.values.size(), 2u);
+  EXPECT_EQ(inTimer->second.values[0].first, "_FlushDenormals");
+  EXPECT_DOUBLE_EQ(inTimer->second.values[0].second, 0.0);
+  EXPECT_EQ(inTimer->second.values[1].first, "_TimerRate");
+  EXPECT_DOUBLE_EQ(inTimer->second.values[1].second, 500.0);
+
+  // Neither the domains nor their drivers start with the tests' values
+  for (const auto &[domain, settings] : r.plan.runtimeSettings) {
+    for (const auto &setting : settings) {
+      EXPECT_FALSE(setting.given) << domain << " " << setting.name;
+    }
+  }
+  // Nor does a configuration's resource come into the build
+  EXPECT_FALSE(r.plan.activeResources.count("_MainThread"));
+}
+
+// Each kind of mistake is reported at the test, saying what is allowed
+TEST(TestConfiguration, Errors) {
+  auto r = resolveDesktop(std::string(kTimerProgram) + kAudioProgram +
+                              kTestDomains + R"(
+functionTest NoSetting {
+    target: HostDom
+    configuration: testConfiguration { flushDenormals: on }
+    prepare: []
+    validate: []
+}
+functionTest NotAResource {
+    target: HostDom
+    configuration: testConfiguration { resources: [T] }
+    prepare: []
+    validate: []
+}
+functionTest BuildTime {
+    target: PlatformAudioBlockDomain
+    configuration: testConfiguration { audioBlockSize: 128 }
+    prepare: []
+    validate: []
+}
+functionTest NotASwitch {
+    target: InTimerDom
+    configuration: testConfiguration { flushDenormals: 1 }
+    prepare: []
+    validate: []
+}
+)",
+                          "temp_testconfiguration_errors.stride");
+  ASSERT_NE(r.tree, nullptr);
+
+  auto noSetting = settingsErrors(r.errors, "NoSetting");
+  ASSERT_EQ(noSetting.size(), 1u);
+  EXPECT_NE(noSetting[0].find("'flushDenormals' is not a setting 'NoSetting' "
+                              "can give 'HostDom'. Its settings: none"),
+            std::string::npos)
+      << noSetting[0];
+
+  auto notAResource = settingsErrors(r.errors, "NotAResource");
+  ASSERT_EQ(notAResource.size(), 1u);
+  EXPECT_NE(notAResource[0].find("'T' is not a resource"), std::string::npos)
+      << notAResource[0];
+
+  auto buildTime = settingsErrors(r.errors, "BuildTime");
+  ASSERT_EQ(buildTime.size(), 1u);
+  EXPECT_NE(buildTime[0].find("is fixed when the program is built, so a test "
+                              "cannot change it"),
+            std::string::npos)
+      << buildTime[0];
+
+  auto notASwitch = settingsErrors(r.errors, "NotASwitch");
+  ASSERT_EQ(notASwitch.size(), 1u);
+  EXPECT_NE(notASwitch[0].find("'flushDenormals' needs on or off"),
+            std::string::npos)
+      << notASwitch[0];
+}

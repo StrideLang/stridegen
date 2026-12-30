@@ -71,10 +71,13 @@ void DomainResolver::resolveDomainAliases() {
   };
 
   std::vector<std::shared_ptr<DeclarationNode>> domainsToAdd;
+  // domain and parentDomain name a domain, and so does a functionTest's
+  // target when it names one
   auto replaceIfAlias = [&](const std::shared_ptr<PropertyNode> &prop,
-                            auto &&replace) {
+                            bool isTest, auto &&replace) {
     if (!prop ||
-        (prop->getName() != "domain" && prop->getName() != "parentDomain")) {
+        (prop->getName() != "domain" && prop->getName() != "parentDomain" &&
+         !(isTest && prop->getName() == "target"))) {
       return;
     }
     auto value = prop->getValue();
@@ -107,10 +110,12 @@ void DomainResolver::resolveDomainAliases() {
         node->getNodeType() == AST::ArrayDeclaration) {
       auto decl = std::static_pointer_cast<DeclarationNode>(node);
       const auto properties = decl->getProperties();
+      const bool isTest = decl->getEntityType() == "functionTest";
       for (const auto &prop : properties) {
-        replaceIfAlias(prop, [&](const std::string &name, const ASTNode &v) {
-          decl->replacePropertyValue(name, v);
-        });
+        replaceIfAlias(prop, isTest,
+                       [&](const std::string &name, const ASTNode &v) {
+                         decl->replacePropertyValue(name, v);
+                       });
         if (prop) {
           walk(prop->getValue());
         }
@@ -118,9 +123,10 @@ void DomainResolver::resolveDomainAliases() {
     } else if (node->getNodeType() == AST::Function) {
       auto func = std::static_pointer_cast<FunctionNode>(node);
       for (const auto &prop : func->getProperties()) {
-        replaceIfAlias(prop, [&](const std::string &name, const ASTNode &v) {
-          func->replacePropertyValue(name, v);
-        });
+        replaceIfAlias(prop, false,
+                       [&](const std::string &name, const ASTNode &v) {
+                         func->replacePropertyValue(name, v);
+                       });
         if (prop) {
           walk(prop->getValue());
         }
