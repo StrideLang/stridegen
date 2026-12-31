@@ -80,9 +80,9 @@ private:
   // Declares a signal for the result of value. Returns the entity naming it.
   ASTNode declareHoisted(const ASTNode &value, int size,
                          const ScopeStack &scope, Hoisted &hoisted);
-  // Appends the stream to streams, split into one for each element of a
-  // platform array (AudioIn, AudioOut) it names without an index
-  void splitPlatformArrays(const std::shared_ptr<StreamNode> &stream,
+  // Appends the stream to streams, split into one for each element of a list
+  // or of a platform array (AudioIn, AudioOut) named without an index
+  void splitArraysAndLists(const std::shared_ptr<StreamNode> &stream,
                            const ScopeStack &scope,
                            std::vector<ASTNode> &declarations,
                            std::vector<ASTNode> &streams);
