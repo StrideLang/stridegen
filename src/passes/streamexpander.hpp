@@ -69,6 +69,11 @@ private:
   void hoistInContainer(const ASTNode &container,
                         const std::shared_ptr<DeclarationNode> &owner,
                         const ScopeStack &scope);
+  // Splits a stream that reads or writes several platform entities. Returns
+  // the streams that replace it, in order.
+  std::vector<ASTNode>
+  connectPlatformArrays(const std::shared_ptr<StreamNode> &stream,
+                        const ScopeStack &scope, Hoisted &hoisted);
   void hoistInStream(const std::shared_ptr<StreamNode> &stream,
                      const ScopeStack &scope, Hoisted &hoisted);
   // Hoists from the property values of the calls in a stream member
