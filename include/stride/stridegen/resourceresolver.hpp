@@ -98,9 +98,54 @@ struct ResourcePlan {
     double minimum = 0;       // NaN when it has none
     double maximum = 0;       // NaN when it has none
     std::vector<double> possibleValues;
+    // The value the domain starts with: defaultValue, or what a
+    // domainSettings gives it (given)
+    double value = 0;
+    bool given = false;
   };
   // Active domain -> its runtime settings, in resource order
   std::map<std::string, std::vector<RuntimeSetting>> runtimeSettings;
+
+  // Every resourceConfiguration of the program, by name
+  std::map<std::string, std::shared_ptr<DeclarationNode>> settingDecls;
+  // Active domain -> the names of all its settings (runtime or not), in
+  // resource order
+  std::map<std::string, std::vector<std::string>> domainSettings;
+
+  // An item of a domainSettings' options: a value for one of the
+  // settings of a domain, or of a test's target
+  struct SettingValue {
+    std::string domain; // the domain the settings name, or the test's target
+    std::string test;   // the functionTest the settings name as their domain
+    std::string name;   // the setting, e.g. _AudioBufferSize; empty when the
+                        // item names none
+    std::string written; // the item as written, for messages
+    // The option type that gives the value (configurationFlag,
+    // configurationSwitch, configurationValue), or empty for an item that is
+    // not an option (an error)
+    std::string kind;
+    ASTNode value; // the value given; none for a configurationFlag
+    ASTNode where; // the item
+    std::shared_ptr<DeclarationNode> at; // the domainSettings
+  };
+  std::vector<SettingValue> settingValues; // program order
+
+  // The settings of a functionTest that a domainSettings names as its domain
+  struct TestSettings {
+    std::string domain; // the target
+    // Resources the test requires, for their settings
+    std::vector<std::pair<std::string, ASTNode>> resources;
+    // The settings the test can give: those of the resources the target
+    // holds, its own and those of the domains it runs inside, then those of
+    // the resources the test requires
+    std::vector<std::string> settings;
+    // The values given that are on or off or a number, in order: setting
+    // name, value (1 or 0 for a Switch). CodeValidator checks the rest
+    std::vector<std::pair<std::string, double>> values;
+  };
+  // functionTest name -> its settings, for every test (resources, settings)
+  // and the values domainSettings give it
+  std::map<std::string, TestSettings> testSettings;
 
   // The domain a top-level stream runs in
   std::string streamDomain(const std::shared_ptr<StreamNode> &stream,
@@ -126,6 +171,19 @@ public:
   // A String property's value, or empty
   static std::string stringProperty(const std::shared_ptr<DeclarationNode> &decl,
                                     const std::string &propName);
+  // Whether an entity type declares a setting (resourceConfiguration, or
+  // platformFlag, built on it) or gives one a value (configurationOption and
+  // the types built on it)
+  static bool isSettingType(const std::string &entityType);
+  static bool isOptionType(const std::string &entityType);
+  // The items of a domainSettings' options, without domain or test (the
+  // setting each names, how, and the value it gives). Works before and after
+  // the system turns resourceConfigurations into constants
+  static std::vector<ResourcePlan::SettingValue>
+  optionItems(const std::shared_ptr<DeclarationNode> &settings,
+              const ASTNode &tree);
+  // A resourceConfiguration whose type is Switch (on/off, 1/0 at run time)
+  static bool isSwitchSetting(const std::shared_ptr<DeclarationNode> &config);
   // An Int or Real property's value, or NaN
   static double numberProperty(const std::shared_ptr<DeclarationNode> &decl,
                                const std::string &propName);

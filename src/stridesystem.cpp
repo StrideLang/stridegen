@@ -24,6 +24,7 @@
 
 #include "stride/stridegen/stridesystem.hpp"
 #include "stride/stridegen/codeanalysis.hpp"
+#include "stride/stridegen/resourceresolver.hpp"
 #include "stride/stridegen/toolmanager.hpp"
 #include "stride/utils/astfunctions.h"
 #include "stride/utils/astquery.h"
@@ -1154,18 +1155,104 @@ StrideSystem::getFrameworkFromAlias(const std::string &frameworkAlias) const {
   return frameworkAlias;
 }
 
+void StrideSystem::recordDeclaredOptions(
+    const std::shared_ptr<DeclarationNode> &setting, const ASTNode &tree) {
+  auto names = std::make_shared<ListNode>(setting->getFilename().c_str(),
+                                          setting->getLine(),
+                                          setting->getColumn());
+  std::set<std::string> seen;
+  auto collect = [&](const std::vector<ASTNode> &nodes) {
+    for (const auto &node : nodes) {
+      if (!node || node->getNodeType() != AST::Declaration) {
+        continue;
+      }
+      auto option = std::static_pointer_cast<DeclarationNode>(node);
+      // The base type names a setting without giving it a value
+      if (!ResourceResolver::isOptionType(option->getEntityType()) ||
+          option->getEntityType() == "configurationOption") {
+        continue;
+      }
+      auto named = option->getPropertyValue("option");
+      if (named &&
+          ResourceResolver::stripQualifier(ASTQuery::getNodeName(named)) ==
+              setting->getName() &&
+          seen.insert(option->getName()).second) {
+        names->addChild(std::make_shared<ValueNode>(
+            option->getName(), option->getFilename().c_str(),
+            option->getLine()));
+      }
+    }
+  };
+  collect(tree->getChildren());
+  // What a program can name without a qualifier
+  const auto imports = getImportTrees();
+  if (auto root = imports.find(""); root != imports.end()) {
+    collect(root->second);
+  }
+  setting->setCompilerProperty("declaredOptions", names);
+}
+
 void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
   if (!tree) {
     return;
   }
   std::vector<ASTNode> newChildren = tree->getChildren();
 
+  // Values the program's domainSettings give its settings, by setting name.
+  // A setting fixed when the program is built (runtime: off) is one constant
+  // for the whole program, so its value replaces the default here;
+  // CodeValidator::findResourceErrors checks that domains agree on it. A
+  // runtime setting keeps its default here: each domain gets its own value
+  // when it starts (the domain table).
+  std::map<std::string, ASTNode> givenValues;
   for (const auto &node : tree->getChildren()) {
     if (!node || node->getNodeType() != AST::Declaration) {
       continue;
     }
     auto decl = std::static_pointer_cast<DeclarationNode>(node);
-    if (decl->getEntityType() != "resourceConfiguration") {
+    if (decl->getEntityType() != "domainSettings") {
+      continue;
+    }
+    // A test's settings change no constant: its tests share one build
+    if (auto domain = decl->getPropertyValue("domain")) {
+      auto named = ASTQuery::findDeclarationByName(
+          ResourceResolver::stripQualifier(ASTQuery::getNodeName(domain)), {},
+          tree);
+      if (named && named->getEntityType() == "functionTest") {
+        continue;
+      }
+    }
+    for (const auto &item : ResourceResolver::optionItems(decl, tree)) {
+      if (item.name.empty()) {
+        continue;
+      }
+      if (item.kind.empty()) {
+        // A setting listed where an option belongs: CodeValidator reports it,
+        // and suggests the options declared for it
+        auto setting = ASTQuery::findDeclarationByName(item.name, {}, tree);
+        if (setting &&
+            ResourceResolver::isSettingType(setting->getEntityType())) {
+          recordDeclaredOptions(setting, tree);
+        }
+        continue;
+      }
+      if (item.kind == "configurationFlag") {
+        givenValues.emplace(item.name,
+                            std::make_shared<ValueNode>(
+                                true, decl->getFilename().c_str(),
+                                decl->getLine()));
+      } else if (item.value) {
+        givenValues.emplace(item.name, item.value);
+      }
+    }
+  }
+
+  for (const auto &node : tree->getChildren()) {
+    if (!node || node->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    if (!ResourceResolver::isSettingType(decl->getEntityType())) {
       continue;
     }
     std::string framework;
@@ -1182,6 +1269,14 @@ void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
         });
     if (!configFound) {
       auto defaultVal = decl->getPropertyValue("default");
+      auto runtime = decl->getPropertyValue("runtime");
+      const bool isRuntime =
+          runtime && runtime->getNodeType() == AST::Switch &&
+          std::static_pointer_cast<ValueNode>(runtime)->getSwitchValue();
+      if (auto given = givenValues.find(decl->getName());
+          given != givenValues.end() && !isRuntime) {
+        defaultVal = given->second;
+      }
       if (!defaultVal) {
         continue;
       }
@@ -1228,7 +1323,7 @@ void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
               std::static_pointer_cast<ValueNode>(fwNode)->getStringValue();
         }
         if (childFw == fwName) {
-          if (childDecl->getEntityType() == "resourceConfiguration" &&
+          if (ResourceResolver::isSettingType(childDecl->getEntityType()) &&
               !configEntry->getCompilerProperty("resourceConfiguration")) {
             configEntry->setCompilerProperty("resourceConfiguration",
                                              childDecl);
