@@ -87,6 +87,12 @@ public:
   std::string getFrameworkFromAlias(const std::string &frameworkAlias) const;
 
   void injectResourceConfiguration(const ASTNode &tree);
+  // Keeps the names of the options declared for a setting, by the program or
+  // the library, in its declaredOptions compiler property. A library option
+  // is in the tree only when the program names it, so messages that suggest
+  // one find it here
+  void recordDeclaredOptions(const std::shared_ptr<DeclarationNode> &setting,
+                             const ASTNode &tree);
 
   const std::vector<std::shared_ptr<DeclarationNode>> &
   getConnectionDefinitions() const {

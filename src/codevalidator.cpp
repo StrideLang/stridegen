@@ -1782,13 +1782,23 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
                      : "configurationValue { option: " + entry.name +
                            " value: ... }";
       if (entry.kind.empty()) {
-        // Only options give values, so nothing else can be listed
+        // Only options give values, so nothing else can be listed. Options
+        // already declared for the setting are suggested first
+        std::string declared;
+        if (auto options =
+                config ? config->getCompilerProperty("declaredOptions")
+                       : nullptr) {
+          for (const auto &option : options->getChildren()) {
+            declared += ASTQuery::valueText(option) + ", ";
+          }
+        }
         fail(entry.name.empty()
                  ? "'" + entry.written +
                        "' is not an option. List a configurationFlag, "
                        "configurationSwitch or configurationValue"
                  : "'" + entry.name +
-                       "' is a setting, not an option. Give it with " + howTo);
+                       "' is a setting, not an option. Give it with " +
+                       declared + (declared.empty() ? "" : "or ") + howTo);
         continue;
       }
       if (entry.name.empty()) {

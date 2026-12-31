@@ -381,7 +381,8 @@ domainSettings NoValue {
   const std::pair<const char *, const char *> expected[] = {
       {"NotAnOption", "'T' is not an option"},
       {"FlagListed", "'_FlushDenormals' is a setting, not an option. Give it "
-                     "with configurationFlag { option: _FlushDenormals }"},
+                     "with FlushDenormals, or configurationFlag { option: "
+                     "_FlushDenormals }"},
       {"RateListed", "'_TimerRate' is a setting, not an option. Give it with "
                      "configurationValue { option: _TimerRate"},
       {"NotASetting", "'T' is not a setting"},
@@ -391,6 +392,27 @@ domainSettings NoValue {
     ASSERT_EQ(messages.size(), 1u) << name;
     EXPECT_NE(messages[0].find(message), std::string::npos) << messages[0];
   }
+}
+
+// A setting listed by itself: the options the program declares for it are
+// suggested, whatever they are called
+TEST(DomainSettings, SuggestsDeclaredOptions) {
+  auto r = resolveDesktop(std::string(kTimerProgram) + R"(
+configurationValue SlowTimer { option: _TimerRate value: 100 }
+configurationValue FastTimer { option: _TimerRate value: 2000 }
+domainSettings RateListed {
+    domain: PlatformTimerDomain
+    options: [ _TimerRate ]
+}
+)",
+                          "temp_domainsettings_suggest.stride");
+  ASSERT_NE(r.tree, nullptr);
+  auto messages = settingsErrors(r.errors, "RateListed");
+  ASSERT_EQ(messages.size(), 1u);
+  EXPECT_NE(messages[0].find("Give it with SlowTimer, FastTimer, or "
+                             "configurationValue { option: _TimerRate"),
+            std::string::npos)
+      << messages[0];
 }
 
 // An option can be declared once, named, and listed by name

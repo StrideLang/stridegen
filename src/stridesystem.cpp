@@ -1155,6 +1155,43 @@ StrideSystem::getFrameworkFromAlias(const std::string &frameworkAlias) const {
   return frameworkAlias;
 }
 
+void StrideSystem::recordDeclaredOptions(
+    const std::shared_ptr<DeclarationNode> &setting, const ASTNode &tree) {
+  auto names = std::make_shared<ListNode>(setting->getFilename().c_str(),
+                                          setting->getLine(),
+                                          setting->getColumn());
+  std::set<std::string> seen;
+  auto collect = [&](const std::vector<ASTNode> &nodes) {
+    for (const auto &node : nodes) {
+      if (!node || node->getNodeType() != AST::Declaration) {
+        continue;
+      }
+      auto option = std::static_pointer_cast<DeclarationNode>(node);
+      // The base type names a setting without giving it a value
+      if (!ResourceResolver::isOptionType(option->getEntityType()) ||
+          option->getEntityType() == "configurationOption") {
+        continue;
+      }
+      auto named = option->getPropertyValue("option");
+      if (named &&
+          ResourceResolver::stripQualifier(ASTQuery::getNodeName(named)) ==
+              setting->getName() &&
+          seen.insert(option->getName()).second) {
+        names->addChild(std::make_shared<ValueNode>(
+            option->getName(), option->getFilename().c_str(),
+            option->getLine()));
+      }
+    }
+  };
+  collect(tree->getChildren());
+  // What a program can name without a qualifier
+  const auto imports = getImportTrees();
+  if (auto root = imports.find(""); root != imports.end()) {
+    collect(root->second);
+  }
+  setting->setCompilerProperty("declaredOptions", names);
+}
+
 void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
   if (!tree) {
     return;
@@ -1187,6 +1224,16 @@ void StrideSystem::injectResourceConfiguration(const ASTNode &tree) {
     }
     for (const auto &item : ResourceResolver::optionItems(decl, tree)) {
       if (item.name.empty()) {
+        continue;
+      }
+      if (item.kind.empty()) {
+        // A setting listed where an option belongs: CodeValidator reports it,
+        // and suggests the options declared for it
+        auto setting = ASTQuery::findDeclarationByName(item.name, {}, tree);
+        if (setting &&
+            ResourceResolver::isSettingType(setting->getEntityType())) {
+          recordDeclaredOptions(setting, tree);
+        }
         continue;
       }
       if (item.kind == "configurationFlag") {
