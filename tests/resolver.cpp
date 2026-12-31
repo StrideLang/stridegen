@@ -1945,3 +1945,64 @@ K.previous >> Out;
     EXPECT_GE(errors.size(), 2u);
   }
 }
+
+// The body of an inline reaction can read .previous of the entities around it,
+// under the same rules as the streams of its container
+TEST(Resolver, PreviousInInlineReactions) {
+  auto strideroot = ASTFunctions::getDefaultStrideRoot();
+  auto errorsOf = [&](const std::string &code) {
+    auto fileName = writeCodeToFile("use Desktop version 1.0\n" + code);
+    auto tree = AST::parseFile(fileName.c_str(), nullptr);
+    CodeResolver resolver(tree, strideroot);
+    resolver.process();
+    CodeValidator validator(tree);
+    return validator.getErrors();
+  };
+  auto count = [](const std::vector<LangError> &errors,
+                  LangError::ErrorType type) {
+    return std::count_if(errors.begin(), errors.end(),
+                         [&](const LangError &e) { return e.type == type; });
+  };
+  auto module = [](const std::string &streams) {
+    return R"(
+module Latch {
+  ports: [
+    mainInputPort InPort { entity: In }
+    mainOutputPort OutPort { entity: Out }
+  ]
+  entities: [
+    signal In { type: Int domain: OutPort.domain }
+    switch Go { default: on domain: OutPort.domain }
+    signal Count { type: Int default: 0 domain: OutPort.domain }
+    signal Out { type: Int domain: OutPort.domain }
+  ]
+  streams: [ )" +
+           streams + R"( ]
+}
+signal A { type: Int default: 1 }
+signal B { type: Int default: 0 }
+A >> Latch() >> B;
+)";
+  };
+
+  auto errors = errorsOf(module(
+      "Go >> reaction { Count.previous + 1 >> Count; }; Count >> Out;"));
+  EXPECT_TRUE(errors.empty())
+      << (errors.empty() ? "" : errors.front().getErrorText());
+
+  errors = errorsOf(module("Go >> reaction { In.previous >> Out; };"));
+  EXPECT_EQ(count(errors, LangError::PreviousOnPortEntity), 1);
+
+  errors = errorsOf(
+      module("In >> Count; Go >> reaction { Count.previous >> Out; };"));
+  EXPECT_EQ(count(errors, LangError::PreviousAfterWrite), 1);
+
+  errors = errorsOf(R"(
+signal X { type: Int default: 0 }
+signal Y { type: Int default: 0 }
+switch Go { default: on }
+5 >> X;
+Go >> reaction { X.previous >> Y; };
+)");
+  EXPECT_EQ(count(errors, LangError::PreviousAfterWrite), 1);
+}

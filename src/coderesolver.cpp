@@ -253,6 +253,9 @@ void CodeResolver::process() {
   i2cConfigurator.lowerDeviceEntities();
   platformInit.overlayFrameworkDataTypes();
   ASTFunctions::fillDefaultProperties(m_ctx->tree);
+  // The body of an inline reaction is made of children of its declaration.
+  // The passes below only look at properties, so it must be in `streams`.
+  astNormalizer.hoistDeclarationChildren();
   ASTFunctions::processAnoymousDeclarations(m_ctx->tree);
 
   astNormalizer.declareModuleInternalEntities();
@@ -272,6 +275,7 @@ void CodeResolver::process() {
   i2cConfigurator.lowerDeviceEntities();
   platformInit.overlayFrameworkDataTypes();
   ASTFunctions::fillDefaultProperties(m_ctx->tree);
+  astNormalizer.hoistDeclarationChildren();
   ASTFunctions::processAnoymousDeclarations(m_ctx->tree);
   astNormalizer.lowerPreviousAccesses();
   streamExpander.expandValueRanges();
