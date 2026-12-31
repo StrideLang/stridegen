@@ -47,6 +47,13 @@ private:
   void sliceDomainsInNode(const std::shared_ptr<DeclarationNode> &module,
                           ScopeStack scopeStack);
 
+  // Gives the entities that only reactions and loops use the domain these are
+  // called in
+  void setDomainOfEntitiesInCalls(const ASTNode &node,
+                                  const ScopeStack &localScope,
+                                  const ASTNode &callerDomain,
+                                  std::vector<const void *> &callPath);
+
   ASTNode getModuleContextDomain(const std::shared_ptr<DeclarationNode> &moduleDecl);
   ASTNode getDomainOfUsedGlobals(const std::vector<ASTNode> &streams);
   ASTNode applyDomainOfUsedGlobals(const std::shared_ptr<DeclarationNode> &module,

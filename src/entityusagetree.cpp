@@ -264,7 +264,8 @@ void CodeAnalysis::processStreamNode(const ASTNode &streamNode,
           auto parentEntities = ASTQuery::getModuleEntities(parentDecl);
           for (const auto &external : functionTree.external) {
             if (typeTree.contains(ASTQuery::getNodeName(external.first)) ||
-                external.first->getNodeType() != AST::Declaration) {
+                (external.first->getNodeType() != AST::Declaration &&
+                 external.first->getNodeType() != AST::ArrayDeclaration)) {
               continue;
             }
             auto extDecl =
@@ -456,6 +457,26 @@ void CodeAnalysis::processStreamNodeForDeclaration(
                                                            funcScope, tree);
     }
     nestedTree.instance = nestedFunc;
+    // A reaction or loop passes on what the ones it calls use from outside it
+    if (nestedFuncDecl &&
+        ASTQuery::isDomainMember(
+            ASTQuery::findTypeDeclaration(nestedFuncDecl, funcScope, tree),
+            funcScope, tree) &&
+        ASTQuery::isDomainMember(
+            ASTQuery::findTypeDeclaration(funcDecl, funcScope, tree), funcScope,
+            tree)) {
+      for (const auto &external : nestedTree.external) {
+        std::shared_ptr<DeclarationNode> outEntityDecl;
+        if (external.first &&
+            (external.first->getNodeType() == AST::Declaration ||
+             external.first->getNodeType() == AST::ArrayDeclaration) &&
+            !typeTree.contains(ASTQuery::getNodeName(external.first)) &&
+            determineNodeRole(external.first, funcDecl, funcScope, tree,
+                              outEntityDecl) == NodeRole::External) {
+          typeTree.external.push_back(external);
+        }
+      }
+    }
     typeTree.nodes.push_back(nestedTree);
   } else if (node->getNodeType() == AST::Entity ||
              node->getNodeType() == AST::Array) {
