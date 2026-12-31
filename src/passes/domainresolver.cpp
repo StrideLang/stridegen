@@ -360,6 +360,13 @@ void DomainResolver::processDomains() {
     propagateDomainsForNode(*rit, scopeStack, platformDomain);
   }
 
+  for (const auto &node : children) {
+    if (node && node->getNodeType() == AST::Stream) {
+      std::vector<const void *> callPath;
+      setDomainOfEntitiesInCalls(node, {}, nullptr, callPath);
+    }
+  }
+
   std::vector<ASTNode> newTree;
   for (const ASTNode &node : m_ctx.tree->getChildren()) {
     if (node && node->getNodeType() == AST::Stream) {
@@ -375,6 +382,78 @@ void DomainResolver::processDomains() {
     }
   }
   m_ctx.tree->setChildren(newTree);
+}
+
+void DomainResolver::setDomainOfEntitiesInCalls(
+    const ASTNode &node, const ScopeStack &localScope,
+    const ASTNode &callerDomain, std::vector<const void *> &callPath) {
+  if (!node || node->getNodeType() == AST::Declaration ||
+      node->getNodeType() == AST::ArrayDeclaration) {
+    return;
+  }
+  if ((node->getNodeType() == AST::Entity ||
+       node->getNodeType() == AST::Array) &&
+      callerDomain &&
+      !ASTQuery::findDeclarationForNode(node, localScope, nullptr)) {
+    auto decl = ASTQuery::findDeclarationForNode(node, {}, m_ctx.tree);
+    if (decl && (decl->getEntityType() == "signal" ||
+                 decl->getEntityType() == "switch" ||
+                 decl->getEntityType() == "trigger" ||
+                 decl->getEntityType() == "string")) {
+      setDomainForNode(decl, callerDomain, {});
+    }
+  }
+  if (node->getNodeType() == AST::Function) {
+    auto call = std::static_pointer_cast<FunctionNode>(node);
+    for (const auto &property : call->getProperties()) {
+      if (property) {
+        setDomainOfEntitiesInCalls(property->getValue(), localScope,
+                                   callerDomain, callPath);
+      }
+    }
+    auto decl = ASTQuery::findDeclarationForNode(call, localScope, m_ctx.tree);
+    if (!decl ||
+        (decl->getEntityType() != "reaction" &&
+         decl->getEntityType() != "loop") ||
+        std::find(callPath.begin(), callPath.end(), decl.get()) !=
+            callPath.end()) {
+      return;
+    }
+    // A nested call runs where the call around it does
+    ASTNode domain =
+        callerDomain ? callerDomain
+                     : CodeAnalysis::getNodeDomain(call, localScope, m_ctx.tree);
+    if (!domain || domain->getNodeType() != AST::Entity) {
+      return;
+    }
+    ScopeStack innerScope = localScope;
+    if (auto entities = decl->getPropertyValue("entities")) {
+      innerScope.push_back({decl, entities->getChildren()});
+    }
+    callPath.push_back(decl.get());
+    if (auto streams = decl->getPropertyValue("streams")) {
+      for (const auto &stream : streams->getChildren()) {
+        setDomainOfEntitiesInCalls(stream, innerScope, domain, callPath);
+      }
+    }
+    callPath.pop_back();
+    return;
+  }
+  if (node->getNodeType() == AST::Stream) {
+    StreamNodeIterator it(std::static_pointer_cast<StreamNode>(node));
+    while (auto member = it.next()) {
+      setDomainOfEntitiesInCalls(member, localScope, callerDomain, callPath);
+    }
+    return;
+  }
+  if (node->getNodeType() == AST::Array) {
+    setDomainOfEntitiesInCalls(std::static_pointer_cast<ArrayNode>(node)->index(),
+                               localScope, callerDomain, callPath);
+    return;
+  }
+  for (const auto &child : node->getChildren()) {
+    setDomainOfEntitiesInCalls(child, localScope, callerDomain, callPath);
+  }
 }
 
 void DomainResolver::propagateDomainsForNode(const ASTNode &node,
