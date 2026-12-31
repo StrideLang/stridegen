@@ -263,6 +263,7 @@ void CodeResolver::process() {
   astNormalizer.lowerPreviousAccesses();
   streamExpander.expandIndexedStreams();
   streamExpander.expandParallel();
+  streamExpander.hoistNestedCalls();
   streamExpander.resolveStreamSymbols();
 
   // Resolve objects and properties introduced by stream/parallel expansion

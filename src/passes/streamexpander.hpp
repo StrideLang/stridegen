@@ -30,6 +30,7 @@ public:
   void expandValueRanges();
   void expandIndexedStreams();
   void expandParallel();
+  void hoistNestedCalls();
   void resolveStreamSymbols();
 
 private:
@@ -60,8 +61,32 @@ private:
                                        const ScopeStack &scopeStack,
                                        const ASTNode &tree);
 
+  // Streams and signals that compute the calls nested in another stream
+  struct Hoisted {
+    std::vector<ASTNode> streams;
+    std::vector<ASTNode> declarations;
+  };
+  void hoistInContainer(const ASTNode &container,
+                        const std::shared_ptr<DeclarationNode> &owner,
+                        const ScopeStack &scope);
+  void hoistInStream(const std::shared_ptr<StreamNode> &stream,
+                     const ScopeStack &scope, Hoisted &hoisted);
+  // Hoists from the property values of the calls in a stream member
+  void hoistInProperties(const ASTNode &member, const ScopeStack &scope,
+                         Hoisted &hoisted);
+  // Returns what replaces value: an entity if value is itself hoisted
+  ASTNode hoistInValue(const ASTNode &value, const ScopeStack &scope,
+                       Hoisted &hoisted);
+  // Declares a signal for the result of value. Returns the entity naming it.
+  ASTNode declareHoisted(const ASTNode &value, int size,
+                         const ScopeStack &scope, Hoisted &hoisted);
+  // Puts a signal between a call and the reaction it triggers
+  void nameReactionTriggers(const std::shared_ptr<StreamNode> &stream,
+                            const ScopeStack &scope, Hoisted &hoisted);
+
   ResolverContext &m_ctx;
   int64_t m_parallelGroupId = 0;
+  int64_t m_hoistedCount = 0;
 };
 
 } // namespace strd
