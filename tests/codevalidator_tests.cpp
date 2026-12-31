@@ -1891,3 +1891,88 @@ Func(range: [0..8] value: Arr[4]);
       outOfBounds, "temp_validator_bounds_call_oob.stride")));
 }
 
+// Two declarations of one name in a scope: the later one is reported, with
+// where the first is. A name another type uses is a duplicate too.
+TEST(CodeValidator, DuplicateSymbolIsRejected) {
+  ValidatedProgram program(R"(
+constant Limit { value: 16 }
+constant Other { value: 3 }
+switch Limit { }
+)",
+                           "temp_validator_duplicate.stride");
+  ASSERT_NE(program.tree, nullptr);
+  auto errors = program.errorsOfType(LangError::DuplicateSymbol);
+  ASSERT_EQ(errors.size(), 1u) << program.allErrors();
+  ASSERT_EQ(errors[0].errorTokens.size(), 3u);
+  EXPECT_EQ(errors[0].errorTokens[0], "Limit");
+  EXPECT_EQ(errors[0].errorTokens[2], "2"); // the first declaration's line
+  EXPECT_EQ(errors[0].lineNumber, 4);
+}
+
+// A library imported under a name is reached only through that name: neither
+// without it nor through another one.
+TEST(CodeValidator, CallOutsideTheImportNameIsUndeclared) {
+  ValidatedProgram program(R"(
+import Dsp::Filters as Filt
+signal In { type: Real default: 0.0 domain: RootDomain }
+signal Out[3] { type: Real default: 0.0 domain: RootDomain }
+In >> Filt::LowPass() >> Out[0];
+In >> LowPass() >> Out[1];
+In >> F::LowPass() >> Out[2];
+)",
+                           "temp_validator_import_name.stride");
+  ASSERT_NE(program.tree, nullptr);
+  std::vector<std::string> undeclared;
+  for (const auto &error : program.errorsOfType(LangError::UndeclaredSymbol)) {
+    ASSERT_FALSE(error.errorTokens.empty());
+    undeclared.push_back(error.errorTokens[0]);
+  }
+  std::sort(undeclared.begin(), undeclared.end());
+  EXPECT_EQ(undeclared, (std::vector<std::string>{"F::LowPass", "LowPass"}))
+      << program.allErrors();
+}
+
+// A call may only set the properties its module's ports name.
+TEST(CodeValidator, UnknownCallPropertyIsRejected) {
+  ValidatedProgram program(R"(
+module Source {
+    ports: [
+        mainOutputPort OutputPort { entity: Output }
+        propertyInputPort LevelPort { name: "level" entity: Level }
+    ]
+    entities: [
+        signal Output { type: Real domain: OutputPort.domain }
+        signal Level { type: Real domain: OutputPort.domain }
+    ]
+    streams: [
+        Level >> Output;
+    ]
+}
+signal Out { type: Real default: 0.0 domain: RootDomain }
+Source(level: 1.0 lavel: 1.0) >> Out;
+)",
+                           "temp_validator_call_property.stride");
+  ASSERT_NE(program.tree, nullptr);
+  auto errors = program.errorsOfType(LangError::InvalidPort);
+  ASSERT_EQ(errors.size(), 1u) << program.allErrors();
+  EXPECT_NE(errors[0].getErrorText().find("lavel"), std::string::npos)
+      << errors[0].getErrorText();
+}
+
+// A program has one platform: each `use` after the first is reported.
+TEST(CodeValidator, SecondPlatformIsRejected) {
+  auto errors = validateStrideSnippet(R"(use Desktop version 1.0
+use Desktop
+use OtherPlatform version 1.0
+)",
+                                      "temp_validator_platforms.stride");
+  std::vector<std::pair<int, std::string>> repeated;
+  for (const auto &error : errors) {
+    if (error.type == LangError::SystemRedefinition) {
+      ASSERT_FALSE(error.errorTokens.empty());
+      repeated.push_back({error.lineNumber, error.errorTokens[0]});
+    }
+  }
+  EXPECT_EQ(repeated, (std::vector<std::pair<int, std::string>>{
+                          {2, "Desktop"}, {3, "OtherPlatform"}}));
+}
