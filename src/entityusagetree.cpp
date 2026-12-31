@@ -212,10 +212,9 @@ void CodeAnalysis::processStreamNode(const ASTNode &streamNode,
       auto entities = funcDecl->getPropertyValue("entities");
 
       ScopeStack funcScope;
-      if (ASTQuery::isDomainMember(funcDeclType, scope, tree) &&
-          !scope.empty()) {
-        // Domain members can access parent and root scopes
-        funcScope.push_back(scope.back());
+      if (ASTQuery::isDomainMember(funcDeclType, scope, tree)) {
+        // Domain members can access all the scopes around them
+        funcScope = scope;
       }
       funcScope.push_back(
           {func, entities ? entities->getChildren() : std::vector<ASTNode>{}});
