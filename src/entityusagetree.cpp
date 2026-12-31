@@ -278,7 +278,16 @@ void CodeAnalysis::processStreamNode(const ASTNode &streamNode,
               bool inParentEntities = false;
               for (const auto &pEnt : parentEntities) {
                 if (ASTQuery::getNodeName(pEnt) == extDecl->getName()) {
-                  typeTree.internal.push_back(external);
+                  // The parent keeps it between ticks if it is persistent,
+                  // even when a nested reaction or loop is the first to use it
+                  std::shared_ptr<DeclarationNode> parentEntityDecl;
+                  if (determineNodeRole(extDecl, parentDecl, scope, tree,
+                                        parentEntityDecl) ==
+                      NodeRole::Persistent) {
+                    typeTree.persistent.push_back(external);
+                  } else {
+                    typeTree.internal.push_back(external);
+                  }
                   inParentEntities = true;
                   break;
                 }

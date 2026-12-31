@@ -455,7 +455,10 @@ void RateAndTypeResolver::markUnresolvedOutputType(const ASTNode &source,
   if (!targetDecl) {
     targetDecl = ASTQuery::findDeclarationForNode(target, {}, m_ctx.tree);
   }
-  if (!targetDecl || !targetDecl->getCompilerProperty("autoDeclared")) {
+  // A hoisted signal has no declaration the user could give a type, so it
+  // takes the default one
+  if (!targetDecl || !targetDecl->getCompilerProperty("autoDeclared") ||
+      targetDecl->getCompilerProperty("hoisted")) {
     return;
   }
   auto type = targetDecl->getPropertyValue("type");

@@ -40,12 +40,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <functional>
 #include <optional>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -1709,6 +1711,220 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
                      ": the ratio between them would be wrong after the "
                      "setting changes. Give it no rate, or run it on a "
                      "thread of its own"});
+    }
+  }
+
+  // domainSettings: each of its options names a setting of the
+  // domain's resources (or of a test's target and the resources the test
+  // requires), and gives it a value the setting allows
+  {
+    auto namesList = [](const std::vector<std::string> &names) {
+      std::string out;
+      for (const auto &name : names) {
+        out += (out.empty() ? "" : ", ") + name;
+      }
+      return out.empty() ? std::string("none") : out;
+    };
+    auto number = [](double v) {
+      std::ostringstream ss;
+      ss << v;
+      return ss.str();
+    };
+    // The resources a test requires are resources of the program
+    for (const auto &[test, settings] : plan.testSettings) {
+      for (const auto &[name, at] : settings.resources) {
+        if (!plan.resources.count(name) && at) {
+          emitError(LangError::ConstraintFail, at,
+                    {test, at->getFilename(), std::to_string(at->getLine()),
+                     "'" + name + "' is not a resource of this program"});
+        }
+      }
+    }
+    // A platformFlag is a switch that can change at run time. The system turns
+    // its declaration into a constant, so the schema's check does not see it
+    for (const auto &[name, flag] : plan.settingDecls) {
+      if (!flag || flag->getEntityType() != "platformFlag") {
+        continue;
+      }
+      auto runtime = flag->getPropertyValue("runtime");
+      if (!ResourceResolver::isSwitchSetting(flag) || !runtime ||
+          runtime->getNodeType() != AST::Switch ||
+          !std::static_pointer_cast<ValueNode>(runtime)->getSwitchValue()) {
+        emitError(LangError::ConstraintFail, flag,
+                  {name, flag->getFilename(), std::to_string(flag->getLine()),
+                   "A platformFlag is always a Switch with runtime: on. "
+                   "Declare another kind of setting as a "
+                   "resourceConfiguration"});
+      }
+    }
+    // Who and setting -> where it was given; a build-time setting -> the
+    // value, as text, and the domain that gave it
+    std::map<std::pair<std::string, std::string>, ASTNode> givenAt;
+    std::map<std::string, std::pair<std::string, std::string>> buildValues;
+    for (const auto &entry : plan.settingValues) {
+      const ASTNode at = entry.where ? entry.where : ASTNode(entry.at);
+      const bool forTest = !entry.test.empty();
+      auto fail = [&](const std::string &message) {
+        emitError(LangError::ConstraintFail, at,
+                  {entry.at ? entry.at->getName() : entry.written,
+                   at ? at->getFilename() : "",
+                   std::to_string(at ? at->getLine() : 0), message});
+      };
+      auto config =
+          entry.name.empty() ? nullptr : plan.settingDecls[entry.name];
+      const bool isSwitch = ResourceResolver::isSwitchSetting(config);
+      const bool isFlag = config && config->getEntityType() == "platformFlag";
+      // The option that gives this setting a value
+      const std::string howTo =
+          isFlag     ? "configurationFlag { option: " + entry.name + " }"
+          : isSwitch ? "configurationSwitch { option: " + entry.name +
+                           " value: on }"
+                     : "configurationValue { option: " + entry.name +
+                           " value: ... }";
+      if (entry.kind.empty()) {
+        // Only options give values, so nothing else can be listed. Options
+        // already declared for the setting are suggested first
+        std::string declared;
+        if (auto options =
+                config ? config->getCompilerProperty("declaredOptions")
+                       : nullptr) {
+          for (const auto &option : options->getChildren()) {
+            declared += ASTQuery::valueText(option) + ", ";
+          }
+        }
+        fail(entry.name.empty()
+                 ? "'" + entry.written +
+                       "' is not an option. List a configurationFlag, "
+                       "configurationSwitch or configurationValue"
+                 : "'" + entry.name +
+                       "' is a setting, not an option. Give it with " +
+                       declared + (declared.empty() ? "" : "or ") + howTo);
+        continue;
+      }
+      if (entry.name.empty()) {
+        fail("'" + entry.written +
+             "' is not a setting (a resourceConfiguration)");
+        continue;
+      }
+      if (forTest && entry.domain.empty()) {
+        fail("'" + entry.test + "' has no target domain to give '" +
+             entry.name + "'");
+        continue;
+      }
+      if (entry.domain.empty() || !allDomains.count(entry.domain)) {
+        fail("'" + entry.domain + "' is not a domain or test of this program");
+        continue;
+      }
+      if (!forTest && !plan.isActive(entry.domain)) {
+        fail("Nothing runs in '" + entry.domain +
+             "', so its settings are not used");
+        continue;
+      }
+      const std::string who = forTest ? entry.test : entry.domain;
+      const auto &names = forTest ? plan.testSettings[entry.test].settings
+                                  : plan.domainSettings[entry.domain];
+      if (std::find(names.begin(), names.end(), entry.name) == names.end()) {
+        fail("'" + entry.name + "' is not a setting of '" + who +
+             "'. Its settings: " + namesList(names) +
+             (forTest ? ". The test can require a resource that has it"
+                      : ""));
+        continue;
+      }
+      if (!givenAt.emplace(std::make_pair(who, entry.name), at).second) {
+        fail("'" + entry.name + "' of '" + who + "' is given more than once");
+        continue;
+      }
+      const auto type = entry.value ? entry.value->getNodeType() : AST::None;
+      double value = 0;
+      if (entry.kind == "configurationOption") {
+        fail("A configurationOption gives '" + entry.name +
+             "' no value. Give it with " + howTo);
+        continue;
+      }
+      if (entry.kind == "configurationFlag") {
+        if (!isFlag) {
+          fail("'" + entry.name + "' is not a platformFlag. Give it with " +
+               howTo);
+          continue;
+        }
+        value = 1.0;
+      } else if (entry.kind == "configurationSwitch") {
+        if (!isSwitch) {
+          fail("'" + entry.name +
+               "' takes a number. Give it with " + howTo);
+          continue;
+        }
+        if (type != AST::Switch) {
+          fail("'" + entry.name + "' needs on or off written in place");
+          continue;
+        }
+        value = std::static_pointer_cast<ValueNode>(entry.value)
+                        ->getSwitchValue()
+                    ? 1.0
+                    : 0.0;
+      } else {
+        if (isSwitch) {
+          fail("'" + entry.name + "' is on or off. Give it with " + howTo);
+          continue;
+        }
+        if (type != AST::Int && type != AST::Real) {
+          fail("'" + entry.name + "' needs a number written in place");
+          continue;
+        }
+        value = std::static_pointer_cast<ValueNode>(entry.value)->toReal();
+      }
+      std::vector<double> allowed;
+      if (auto values = config ? config->getPropertyValue("possibleValues")
+                               : nullptr;
+          values && values->getNodeType() == AST::List) {
+        for (const auto &v : values->getChildren()) {
+          if (v->getNodeType() == AST::Int || v->getNodeType() == AST::Real) {
+            allowed.push_back(std::static_pointer_cast<ValueNode>(v)->toReal());
+          }
+        }
+      }
+      if (!allowed.empty() &&
+          std::find(allowed.begin(), allowed.end(), value) == allowed.end()) {
+        std::string list;
+        for (double v : allowed) {
+          list += (list.empty() ? "" : ", ") + number(v);
+        }
+        fail("'" + entry.name + "' cannot be " + number(value) +
+             ". It can be: " + list);
+        continue;
+      }
+      const double minimum =
+          config ? ResourceResolver::numberProperty(config, "minimum")
+                 : std::nan("");
+      const double maximum =
+          config ? ResourceResolver::numberProperty(config, "maximum")
+                 : std::nan("");
+      if ((!std::isnan(minimum) && value < minimum) ||
+          (!std::isnan(maximum) && value > maximum)) {
+        fail("'" + entry.name + "' cannot be " + number(value) +
+             ". It can be from " + number(minimum) + " to " + number(maximum));
+        continue;
+      }
+      // A setting fixed when the program is built is one value for the
+      // whole program, and for all its tests
+      auto runtime = config ? config->getPropertyValue("runtime") : nullptr;
+      const bool isRuntime =
+          runtime && runtime->getNodeType() == AST::Switch &&
+          std::static_pointer_cast<ValueNode>(runtime)->getSwitchValue();
+      if (!isRuntime && forTest) {
+        fail("'" + entry.name +
+             "' is fixed when the program is built, so a test cannot change "
+             "it: its tests share one build");
+      } else if (!isRuntime) {
+        auto [it, inserted] = buildValues.emplace(
+            entry.name, std::make_pair(number(value), entry.domain));
+        if (!inserted && it->second.first != number(value)) {
+          fail("'" + entry.name +
+               "' is fixed when the program is built, so it has one value "
+               "for the whole program: '" +
+               it->second.second + "' gives it " + it->second.first);
+        }
+      }
     }
   }
 

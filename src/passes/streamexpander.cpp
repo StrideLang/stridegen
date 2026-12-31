@@ -1068,6 +1068,287 @@ ASTNode StreamExpander::expandFunctionFromProperties(
   return newFunctions;
 }
 
+namespace {
+
+// Whether reading this entity calls the platform (a platformEntity with
+// outputs, such as AudioIn) instead of loading a variable
+bool isPlatformRead(const ASTNode &node, const ScopeStack &scope,
+                    const ASTNode &tree) {
+  if (!node || (node->getNodeType() != AST::Entity &&
+                node->getNodeType() != AST::Array)) {
+    return false;
+  }
+  auto decl = ASTQuery::findDeclarationForNode(node, scope, tree);
+  auto typeDecl = decl ? ASTQuery::findTypeDeclarationByName(
+                             decl->getEntityType(), scope, tree)
+                       : nullptr;
+  if (!typeDecl || typeDecl->getEntityType() != "platformEntity") {
+    return false;
+  }
+  auto outputs = typeDecl->getPropertyValue("outputs");
+  return outputs && outputs->getNodeType() == AST::List &&
+         !outputs->getChildren().empty();
+}
+
+// Whether the module reads this property, so that a call can compute it
+bool isInputProperty(const std::shared_ptr<DeclarationNode> &funcDecl,
+                     const std::string &propertyName) {
+  auto ports = funcDecl ? funcDecl->getPropertyValue("ports") : nullptr;
+  if (!ports) {
+    return false;
+  }
+  for (const auto &port : ports->getChildren()) {
+    if (!port || port->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto portDecl = std::static_pointer_cast<DeclarationNode>(port);
+    auto name = portDecl->getPropertyValue("name");
+    if (name && name->getNodeType() == AST::String &&
+        std::static_pointer_cast<ValueNode>(name)->getStringValue() ==
+            propertyName) {
+      return portDecl->getEntityType() == "propertyInputPort";
+    }
+  }
+  return false;
+}
+
+std::shared_ptr<ListNode> makeEmptyList(const ASTNode &location) {
+  return std::make_shared<ListNode>(nullptr, location->getFilename().c_str(),
+                                    location->getLine(),
+                                    location->getColumn());
+}
+
+} // namespace
+
+// `Osc() * 0.5 >> Out` becomes `Osc() >> __Value_0; __Value_0 * 0.5 >> Out`.
+// Only a stream member can call a module or read a platform entity, so calls
+// and reads inside an expression, a list or a property get their own stream.
+void StreamExpander::hoistNestedCalls() {
+  hoistInContainer(m_ctx.tree, nullptr, ScopeStack());
+}
+
+void StreamExpander::hoistInContainer(
+    const ASTNode &container, const std::shared_ptr<DeclarationNode> &owner,
+    const ScopeStack &scope) {
+  const std::vector<ASTNode> children = container->getChildren();
+  std::vector<ASTNode> newChildren;
+  Hoisted hoisted;
+  for (const auto &child : children) {
+    if (child && child->getNodeType() == AST::Stream) {
+      hoisted.streams.clear();
+      auto stream = std::static_pointer_cast<StreamNode>(child);
+      hoistInStream(stream, scope, hoisted);
+      if (owner && owner->getEntityType() == "module") {
+        nameReactionTriggers(stream, scope, hoisted);
+      }
+      newChildren.insert(newChildren.end(), hoisted.streams.begin(),
+                         hoisted.streams.end());
+    }
+    newChildren.push_back(child);
+  }
+  if (!hoisted.declarations.empty()) {
+    container->setChildren(newChildren);
+    auto entities = owner ? owner->getPropertyValue("entities") : nullptr;
+    const ASTNode &target =
+        entities && entities->getNodeType() == AST::List ? entities
+                                                         : m_ctx.tree;
+    for (const auto &decl : hoisted.declarations) {
+      target->addChild(decl);
+    }
+  }
+
+  for (const auto &child : children) {
+    if (!child || (child->getNodeType() != AST::Declaration &&
+                   child->getNodeType() != AST::ArrayDeclaration)) {
+      continue;
+    }
+    auto decl = std::static_pointer_cast<DeclarationNode>(child);
+    ScopeStack innerScope = scope;
+    auto entities = decl->getPropertyValue("entities");
+    if (entities && entities->getNodeType() == AST::List) {
+      innerScope.push_back({decl, entities->getChildren()});
+    }
+    for (const auto &property : decl->getProperties()) {
+      ASTNode value = property ? property->getValue() : nullptr;
+      if (!value || property->getName() == "constraints") {
+        continue;
+      }
+      if (value->getNodeType() == AST::Stream) {
+        auto streams = makeEmptyList(value);
+        streams->addChild(value);
+        hoistInContainer(streams, decl, innerScope);
+        if (streams->getChildren().size() > 1) {
+          decl->replacePropertyValue(property->getName(), streams);
+        }
+      } else if (value->getNodeType() == AST::List &&
+                 !value->getChildren().empty()) {
+        hoistInContainer(value, decl, innerScope);
+      }
+    }
+  }
+}
+
+void StreamExpander::hoistInStream(const std::shared_ptr<StreamNode> &stream,
+                                   const ScopeStack &scope, Hoisted &hoisted) {
+  ASTNode head = stream->getLeft();
+  if (head && (head->getNodeType() == AST::Expression ||
+               head->getNodeType() == AST::List)) {
+    hoistInValue(head, scope, hoisted);
+  }
+  for (std::shared_ptr<StreamNode> current = stream; current;) {
+    hoistInProperties(current->getLeft(), scope, hoisted);
+    ASTNode right = current->getRight();
+    if (right && right->getNodeType() == AST::Stream) {
+      current = std::static_pointer_cast<StreamNode>(right);
+    } else {
+      hoistInProperties(right, scope, hoisted);
+      current = nullptr;
+    }
+  }
+}
+
+void StreamExpander::hoistInProperties(const ASTNode &member,
+                                       const ScopeStack &scope,
+                                       Hoisted &hoisted) {
+  if (!member) {
+    return;
+  }
+  if (member->getNodeType() == AST::List) {
+    for (const auto &element : member->getChildren()) {
+      hoistInProperties(element, scope, hoisted);
+    }
+    return;
+  }
+  if (member->getNodeType() != AST::Function) {
+    return;
+  }
+  auto func = std::static_pointer_cast<FunctionNode>(member);
+  auto funcDecl = ASTQuery::findDeclarationForNode(func, scope, m_ctx.tree);
+  for (const auto &property : func->getProperties()) {
+    if (property && isInputProperty(funcDecl, property->getName())) {
+      ASTNode value = property->getValue();
+      ASTNode replacement = hoistInValue(value, scope, hoisted);
+      if (replacement != value) {
+        property->replaceValue(replacement);
+      }
+    }
+  }
+}
+
+ASTNode StreamExpander::hoistInValue(const ASTNode &value,
+                                     const ScopeStack &scope,
+                                     Hoisted &hoisted) {
+  if (!value) {
+    return value;
+  }
+  if (value->getNodeType() == AST::Expression) {
+    auto expr = std::static_pointer_cast<ExpressionNode>(value);
+    if (expr->isUnary()) {
+      ASTNode operand = expr->getValue();
+      ASTNode replacement = hoistInValue(operand, scope, hoisted);
+      if (replacement != operand) {
+        expr->replaceValue(replacement);
+      }
+      return value;
+    }
+    ASTNode left = expr->getLeft();
+    ASTNode newLeft = hoistInValue(left, scope, hoisted);
+    if (newLeft != left) {
+      expr->replaceLeft(newLeft);
+    }
+    ASTNode right = expr->getRight();
+    ASTNode newRight = hoistInValue(right, scope, hoisted);
+    if (newRight != right) {
+      expr->replaceRight(newRight);
+    }
+    return value;
+  }
+  if (value->getNodeType() == AST::List) {
+    std::vector<ASTNode> elements = value->getChildren();
+    bool modified = false;
+    for (auto &element : elements) {
+      ASTNode replacement = hoistInValue(element, scope, hoisted);
+      modified |= replacement != element;
+      element = replacement;
+    }
+    if (modified) {
+      value->setChildren(elements);
+    }
+    return value;
+  }
+
+  ASTNode source = value;
+  if (value->getNodeType() == AST::Function) {
+    auto funcDecl = ASTQuery::findDeclarationForNode(value, scope, m_ctx.tree);
+    if (!funcDecl) {
+      return value; // Reported as undeclared later
+    }
+    if (auto instances = expandFunctionFromProperties(
+            std::static_pointer_cast<FunctionNode>(value), scope, m_ctx.tree)) {
+      source = instances;
+    }
+  } else if (!isPlatformRead(value, scope, m_ctx.tree)) {
+    return value;
+  }
+  int size = CodeAnalysis::getNodeNumOutputs(source, scope, m_ctx.tree);
+  if (size == 0) {
+    return value; // Nothing to read
+  }
+  hoistInProperties(source, scope, hoisted);
+  if (source->getNodeType() == AST::List) {
+    hoistInValue(source, scope, hoisted);
+  }
+
+  ASTNode signal = declareHoisted(value, size, scope, hoisted);
+  hoisted.streams.push_back(std::make_shared<StreamNode>(
+      source, signal, value->getFilename().c_str(), value->getLine(),
+      value->getColumn()));
+  return signal->deepCopy();
+}
+
+ASTNode StreamExpander::declareHoisted(const ASTNode &value, int size,
+                                       const ScopeStack &scope,
+                                       Hoisted &hoisted) {
+  const std::string name = "__Value_" + std::to_string(m_hoistedCount++);
+  const std::string file = value->getFilename();
+  auto decl = AstNormalizer::createSignalDeclaration(name, size, scope,
+                                                     m_ctx.tree);
+  decl->setFilename(file);
+  decl->setLine(value->getLine());
+  decl->setCompilerProperty(
+      "hoisted", std::make_shared<ValueNode>(true, __FILE__, __LINE__));
+  hoisted.declarations.push_back(decl);
+  return std::make_shared<EntityNode>(name, file.c_str(), value->getLine(),
+                                      value->getColumn());
+}
+
+// The reaction may run in another domain of the module than the call that
+// triggers it. Each domain is a function of its own, so the trigger has to be
+// a signal, which both can reach, instead of a value passed along the stream.
+void StreamExpander::nameReactionTriggers(
+    const std::shared_ptr<StreamNode> &stream, const ScopeStack &scope,
+    Hoisted &hoisted) {
+  for (std::shared_ptr<StreamNode> current = stream; current;) {
+    ASTNode right = current->getRight();
+    auto rest = right && right->getNodeType() == AST::Stream
+                    ? std::static_pointer_cast<StreamNode>(right)
+                    : nullptr;
+    ASTNode call = current->getLeft();
+    ASTNode next = rest ? rest->getLeft() : right;
+    if (call && call->getNodeType() == AST::Function && next &&
+        next->getNodeType() == AST::Function) {
+      auto nextDecl = ASTQuery::findDeclarationForNode(next, scope, m_ctx.tree);
+      if (nextDecl && nextDecl->getEntityType() == "reaction" &&
+          CodeAnalysis::getNodeNumOutputs(call, scope, m_ctx.tree) == 1) {
+        current->setRight(std::make_shared<StreamNode>(
+            declareHoisted(call, 1, scope, hoisted), right,
+            call->getFilename().c_str(), call->getLine(), call->getColumn()));
+      }
+    }
+    current = rest;
+  }
+}
+
 void StreamExpander::resolveStreamSymbols() {
   for (const ASTNode &node : m_ctx.tree->getChildren()) {
     if (!node) {
