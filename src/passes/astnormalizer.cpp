@@ -147,7 +147,9 @@ void AstNormalizer::hoistDeclarationChildren() {
               node->getNodeType() == AST::ArrayDeclaration) {
             auto decl = std::static_pointer_cast<DeclarationNode>(node);
             std::vector<ASTNode> toDelete;
-            for (const auto &child : decl->getChildren()) {
+            // A copy: appendToListProp can add a property to the declaration
+            const std::vector<ASTNode> declChildren = decl->getChildren();
+            for (const auto &child : declChildren) {
               if (!child) {
                 continue;
               }
@@ -174,6 +176,8 @@ void AstNormalizer::hoistDeclarationChildren() {
             for (const auto &deadProp : toDelete) {
               decl->removeProperty(deadProp);
             }
+            // An inline reaction can hold another one in its own streams
+            walkChildren(toDelete);
           } else {
             walkChildren(node->getChildren());
           }

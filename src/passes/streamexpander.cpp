@@ -53,6 +53,18 @@ ASTNode makeZeroOrFalseForArrayDecl(const std::shared_ptr<DeclarationNode> &decl
   return std::make_shared<ValueNode>(false, file, line);
 }
 
+// array[index]
+ASTNode makeElement(const std::shared_ptr<EntityNode> &array, int index) {
+  const std::string file = array->getFilename();
+  auto indexList = std::make_shared<ListNode>(
+      std::make_shared<ValueNode>(static_cast<int64_t>(index), file.c_str(),
+                                  array->getLine(), array->getColumn()),
+      file.c_str(), array->getLine(), array->getColumn());
+  return std::make_shared<ArrayNode>(array->getName(), indexList, file.c_str(),
+                                     array->getLine(),
+                                     array->getNamespaceList());
+}
+
 ASTNode expandRangesInASTNode(const ASTNode &node, const ScopeStack &scope,
                               const ASTNode &tree, bool isWriteTarget = false) {
   if (!node) {
@@ -314,13 +326,7 @@ int64_t autoBroadcastCount(ASTNode &left,
         auto elements = std::make_shared<ListNode>(
             nullptr, item->getFilename().c_str(), item->getLine());
         for (int64_t i = 0; i < size; ++i) {
-          auto indexList = std::make_shared<ListNode>(
-              std::make_shared<ValueNode>(i, item->getFilename().c_str(),
-                                          item->getLine()),
-              item->getFilename().c_str(), item->getLine());
-          elements->addChild(std::make_shared<ArrayNode>(
-              entityNode->getName(), indexList, item->getFilename().c_str(),
-              item->getLine(), entityNode->getNamespaceList()));
+          elements->addChild(makeElement(entityNode, static_cast<int>(i)));
         }
         expandedItems.push_back(elements);
       } else {
@@ -407,24 +413,6 @@ ASTNode flattenListIfNested(const ASTNode &left) {
   return flatList;
 }
 
-// An element of a named array, or the entity itself if it is not an array
-ASTNode elementOf(const ASTNode &entity, int index, const ScopeStack &scope,
-                  const ASTNode &tree) {
-  auto decl = ASTQuery::findDeclarationForNode(entity, scope, tree);
-  if (!decl || decl->getNodeType() != AST::ArrayDeclaration) {
-    return entity->deepCopy();
-  }
-  auto node = std::static_pointer_cast<EntityNode>(entity);
-  const std::string file = entity->getFilename();
-  auto indices = std::make_shared<ListNode>(
-      std::make_shared<ValueNode>(static_cast<int64_t>(index), file.c_str(),
-                                  entity->getLine(), entity->getColumn()),
-      file.c_str(), entity->getLine(), entity->getColumn());
-  return std::make_shared<ArrayNode>(node->getName(), indices, file.c_str(),
-                                     entity->getLine(), entity->getColumn(),
-                                     node->getNamespaceList());
-}
-
 // The elements a stream member stands for, one by one: those of a list, of an
 // array named without an index, or the member itself. Empty if they can't be
 // taken apart: a call, or an expression of whole arrays. A buffer is one
@@ -454,7 +442,8 @@ std::vector<ASTNode> memberElements(const ASTNode &member,
         decl->getEntityType() != "buffer") {
       const int size = ASTQuery::getNodeSize(member, scope, tree);
       for (int i = 0; i < size; ++i) {
-        elements.push_back(elementOf(member, i, scope, tree));
+        elements.push_back(
+            makeElement(std::static_pointer_cast<EntityNode>(member), i));
       }
       return elements;
     }
@@ -763,18 +752,21 @@ std::vector<ASTNode> StreamExpander::expandSingleIndexedStream(
         }
       }
     } else {
-      // An array named without an index takes one call's value per element
+      // Each instance writes its own element of an array of that many
+      const bool isArray =
+          N > 1 && outNode->getNodeType() == AST::Entity &&
+          CodeAnalysis::getNodeNumInputs(outNode, scope, tree) == N;
       auto outDecl = outNode->getNodeType() == AST::Entity
                          ? ASTQuery::findDeclarationForNode(outNode, scope, tree)
                          : nullptr;
       auto funcDecl = ASTQuery::findDeclarationForNode(funcNode, scope, tree);
-      const bool perElement =
-          N > 1 && outDecl &&
-          outDecl->getNodeType() == AST::ArrayDeclaration && funcDecl &&
-          CodeAnalysis::getTypeNumOutputs(funcDecl, scope, tree, nullptr) == 1;
       const int outSize =
-          perElement ? ASTQuery::getNodeSize(outNode, scope, tree) : 0;
-      if (perElement && outSize > 0 && outSize != N) {
+          outDecl && outDecl->getNodeType() == AST::ArrayDeclaration
+              ? ASTQuery::getNodeSize(outNode, scope, tree)
+              : 0;
+      if (N > 1 && !isArray && outSize > 0 && funcDecl &&
+          CodeAnalysis::getTypeNumOutputs(funcDecl, scope, tree, nullptr) ==
+              1) {
         LangError error;
         error.type = LangError::StreamMemberSizeMismatch;
         outNode->copyLocationTo(error);
@@ -784,8 +776,9 @@ std::vector<ASTNode> StreamExpander::expandSingleIndexedStream(
       }
       for (int64_t i = 0; i < N; ++i) {
         instanceOutputs[i] =
-            perElement ? elementOf(outNode, static_cast<int>(i), scope, tree)
-                       : outNode->deepCopy();
+            isArray ? makeElement(std::static_pointer_cast<EntityNode>(outNode),
+                                  static_cast<int>(i))
+                    : outNode->deepCopy();
       }
     }
   }
@@ -1194,47 +1187,52 @@ ASTNode StreamExpander::expandFunctionFromProperties(
 
 namespace {
 
-enum class PlatformAccess { None, Read, Write };
-
-// Whether using this entity calls the platform instead of a variable: to read
-// it (a platformEntity with outputs, such as AudioIn), or to write it
-PlatformAccess platformAccess(const ASTNode &node, const ScopeStack &scope,
-                              const ASTNode &tree) {
+// The type of a platform entity, such as AudioIn: using it calls the platform
+// instead of loading or storing a variable. Null for any other node.
+std::shared_ptr<DeclarationNode> platformEntityType(const ASTNode &node,
+                                                    const ScopeStack &scope,
+                                                    const ASTNode &tree) {
   if (!node || (node->getNodeType() != AST::Entity &&
                 node->getNodeType() != AST::Array)) {
-    return PlatformAccess::None;
+    return nullptr;
   }
   auto decl = ASTQuery::findDeclarationForNode(node, scope, tree);
   auto typeDecl = decl ? ASTQuery::findTypeDeclarationByName(
                              decl->getEntityType(), scope, tree)
                        : nullptr;
-  if (!typeDecl || typeDecl->getEntityType() != "platformEntity") {
-    return PlatformAccess::None;
-  }
-  auto outputs = typeDecl->getPropertyValue("outputs");
-  return outputs && outputs->getNodeType() == AST::List &&
-                 !outputs->getChildren().empty()
-             ? PlatformAccess::Read
-             : PlatformAccess::Write;
+  return typeDecl && typeDecl->getEntityType() == "platformEntity" ? typeDecl
+                                                                   : nullptr;
 }
 
+// Whether reading this entity calls the platform
 bool isPlatformRead(const ASTNode &node, const ScopeStack &scope,
                     const ASTNode &tree) {
-  return platformAccess(node, scope, tree) == PlatformAccess::Read;
+  auto typeDecl = platformEntityType(node, scope, tree);
+  auto outputs = typeDecl ? typeDecl->getPropertyValue("outputs") : nullptr;
+  return outputs && outputs->getNodeType() == AST::List &&
+         !outputs->getChildren().empty();
 }
 
-// The size of a platform array named without an index (AudioOut), 0 for
-// anything else
-int platformArraySize(const ASTNode &node, PlatformAccess access,
-                      const ScopeStack &scope, const ASTNode &tree) {
+// The elements of an array of platform entities named without an index
+// (AudioIn, AudioOut). Empty for any other node, and for an array of size 0.
+std::vector<ASTNode> platformArrayElements(const ASTNode &node,
+                                           const ScopeStack &scope,
+                                           const ASTNode &tree) {
+  std::vector<ASTNode> elements;
   if (!node || node->getNodeType() != AST::Entity ||
-      platformAccess(node, scope, tree) != access) {
-    return 0;
+      !platformEntityType(node, scope, tree)) {
+    return elements;
   }
   auto decl = ASTQuery::findDeclarationForNode(node, scope, tree);
-  return decl->getNodeType() == AST::ArrayDeclaration
-             ? std::max(0, ASTQuery::getNodeSize(node, scope, tree))
-             : 0;
+  if (decl->getNodeType() != AST::ArrayDeclaration) {
+    return elements;
+  }
+  const int size = ASTQuery::getEntityDeclaredSize(decl, scope, tree);
+  for (int i = 0; i < size; ++i) {
+    elements.push_back(
+        makeElement(std::static_pointer_cast<EntityNode>(node), i));
+  }
+  return elements;
 }
 
 // Whether the module reads this property, so that a call can compute it
@@ -1257,33 +1255,6 @@ bool isInputProperty(const std::shared_ptr<DeclarationNode> &funcDecl,
     }
   }
   return false;
-}
-
-// Whether resolving the constants turns this value into a literal
-bool resolvesToLiteral(const ASTNode &value, const ScopeStack &scope,
-                       const ASTNode &tree) {
-  if (!value) {
-    return false;
-  }
-  switch (value->getNodeType()) {
-  case AST::Int:
-  case AST::Real:
-  case AST::String:
-  case AST::Switch:
-    return true;
-  case AST::Entity: {
-    auto decl = ASTQuery::findDeclarationForNode(value, scope, tree);
-    return decl && decl->getEntityType() == "constant";
-  }
-  case AST::Expression: {
-    auto expr = std::static_pointer_cast<ExpressionNode>(value);
-    return expr->isUnary() ? resolvesToLiteral(expr->getValue(), scope, tree)
-                           : resolvesToLiteral(expr->getLeft(), scope, tree) &&
-                                 resolvesToLiteral(expr->getRight(), scope, tree);
-  }
-  default:
-    return false;
-  }
 }
 
 // Whether a value uses the entity with this name
@@ -1320,7 +1291,139 @@ std::shared_ptr<ListNode> makeEmptyList(const ASTNode &location) {
                                     location->getColumn());
 }
 
+ASTNode makeList(const std::vector<ASTNode> &elements,
+                 const ASTNode &location) {
+  auto list = makeEmptyList(location);
+  for (const auto &element : elements) {
+    list->addChild(element);
+  }
+  return list;
+}
+
 } // namespace
+
+// Each use of a platform entity is a call for one element, and a list names
+// several targets, so a stream that reads or writes them becomes a stream per
+// element: `AudioIn >> Swap() >> AudioOut` with two channels becomes
+// `[AudioIn[0], AudioIn[1]] >> Swap() >> __Value_0`,
+// `__Value_0[0] >> AudioOut[0]` and `__Value_0[1] >> AudioOut[1]`.
+// A source with fewer values repeats them: a single value goes to every
+// element.
+std::vector<ASTNode>
+StreamExpander::connectArraysAndLists(const std::shared_ptr<StreamNode> &stream,
+                                      const ScopeStack &scope,
+                                      Hoisted &hoisted) {
+  auto isList = [](const ASTNode &node) {
+    return node && node->getNodeType() == AST::List;
+  };
+  auto makeStream = [&](const ASTNode &from, const ASTNode &to) {
+    return std::make_shared<StreamNode>(from, to, stream->getFilename().c_str(),
+                                        stream->getLine(), stream->getColumn());
+  };
+
+  // `X >> [A, B] >> Call()` is `X >> [A, B]; [A, B] >> Call()`
+  std::shared_ptr<StreamNode> last = stream;
+  while (last->getRight() && last->getRight()->getNodeType() == AST::Stream) {
+    auto next = std::static_pointer_cast<StreamNode>(last->getRight());
+    const ASTNode member = next->getLeft();
+    if ((isList(member) || isList(last->getLeft())) &&
+        !targetElements(member, scope, m_ctx.tree).empty()) {
+      auto rest = makeStream(member->deepCopy(), next->getRight());
+      last->setRight(member);
+      auto streams = connectArraysAndLists(stream, scope, hoisted);
+      auto restStreams = connectArraysAndLists(rest, scope, hoisted);
+      streams.insert(streams.end(), restStreams.begin(), restStreams.end());
+      return streams;
+    }
+    last = next;
+  }
+
+  const ASTNode head = stream->getLeft();
+  if (isPlatformRead(head, scope, m_ctx.tree)) {
+    auto elements = platformArrayElements(head, scope, m_ctx.tree);
+    if (elements.size() == 1) {
+      stream->setLeft(elements.front());
+    } else if (!elements.empty()) {
+      stream->setLeft(makeList(elements, head));
+    }
+  }
+
+  const ASTNode source = last->getLeft();
+  const ASTNode sink = last->getRight();
+  const int size = CodeAnalysis::getNodeNumOutputs(source, scope, m_ctx.tree);
+  std::vector<ASTNode> targets = platformArrayElements(sink, scope, m_ctx.tree);
+  if (targets.empty() && isList(sink)) {
+    targets = targetElements(sink, scope, m_ctx.tree);
+    const bool writesPlatform =
+        std::any_of(targets.begin(), targets.end(), [&](const ASTNode &target) {
+          return platformEntityType(target, scope, m_ctx.tree) != nullptr;
+        });
+    // A call can write its outputs straight to as many variables
+    if (!writesPlatform && source->getNodeType() == AST::Function &&
+        size == static_cast<int>(targets.size())) {
+      return {stream};
+    }
+  } else if (targets.empty() && last == stream && isList(source)) {
+    // One stream fills an array of the list's size, but not a larger one
+    targets = targetElements(sink, scope, m_ctx.tree);
+    if (size == static_cast<int>(targets.size())) {
+      return {stream};
+    }
+  }
+  if (size < 1 || targets.empty() ||
+      targets.size() % static_cast<size_t>(size) != 0) {
+    return {stream}; // Reported as a size mismatch when validated
+  }
+
+  std::vector<ASTNode> values;
+  if (last == stream && isList(source)) {
+    values = memberElements(source, scope, m_ctx.tree);
+    if (values.empty()) { // It has calls
+      values = source->getChildren();
+    }
+  }
+  if (targets.size() == 1) {
+    last->setRight(targets.front());
+    if (values.size() == 1) {
+      stream->setLeft(values.front());
+    }
+    return {stream};
+  }
+
+  std::vector<ASTNode> streams;
+  if (static_cast<int>(values.size()) == size) {
+    for (auto &value : values) {
+      // All the values are read before any target is written, so that
+      // `[A, B] >> [B, A]` swaps them, and each is computed only once
+      const bool usesTarget = std::any_of(
+          targets.begin(), targets.end(), [&](const ASTNode &target) {
+            return usesName(value, ASTQuery::getNodeName(target));
+          });
+      const bool computedOften = targets.size() > values.size() &&
+                                 (value->getNodeType() == AST::Expression ||
+                                  value->getNodeType() == AST::Function);
+      if (usesTarget || computedOften) {
+        ASTNode signal = declareHoisted(value, 1, scope, hoisted);
+        streams.push_back(makeStream(value, signal));
+        value = signal;
+      }
+    }
+  } else {
+    auto signal = std::static_pointer_cast<EntityNode>(
+        declareHoisted(source, size, scope, hoisted));
+    last->setRight(signal);
+    streams.push_back(stream);
+    values.clear();
+    for (int i = 0; i < size; ++i) {
+      values.push_back(size == 1 ? signal->deepCopy() : makeElement(signal, i));
+    }
+  }
+  for (size_t i = 0; i < targets.size(); ++i) {
+    streams.push_back(
+        makeStream(values[i % values.size()]->deepCopy(), targets[i]));
+  }
+  return streams;
+}
 
 // `Osc() * 0.5 >> Out` becomes `Osc() >> __Value_0; __Value_0 * 0.5 >> Out`.
 // Only a stream member can call a module or read a platform entity, so calls
@@ -1336,23 +1439,25 @@ void StreamExpander::hoistInContainer(
   std::vector<ASTNode> newChildren;
   Hoisted hoisted;
   for (const auto &child : children) {
-    if (child && child->getNodeType() == AST::Stream) {
+    if (!child || child->getNodeType() != AST::Stream) {
+      newChildren.push_back(child);
+      continue;
+    }
+    for (const auto &node :
+         connectArraysAndLists(std::static_pointer_cast<StreamNode>(child),
+                               scope, hoisted)) {
       hoisted.streams.clear();
-      auto stream = std::static_pointer_cast<StreamNode>(child);
+      auto stream = std::static_pointer_cast<StreamNode>(node);
       hoistInStream(stream, scope, hoisted);
       if (owner && owner->getEntityType() == "module") {
         nameReactionTriggers(stream, scope, hoisted);
       }
-      for (const auto &hoistedStream : hoisted.streams) {
-        splitArraysAndLists(std::static_pointer_cast<StreamNode>(hoistedStream),
-                            scope, hoisted.declarations, newChildren);
-      }
-      splitArraysAndLists(stream, scope, hoisted.declarations, newChildren);
-      continue;
+      newChildren.insert(newChildren.end(), hoisted.streams.begin(),
+                         hoisted.streams.end());
+      newChildren.push_back(stream);
     }
-    newChildren.push_back(child);
   }
-  if (newChildren.size() != children.size()) {
+  if (newChildren != children) {
     container->setChildren(newChildren);
   }
   if (!hoisted.declarations.empty()) {
@@ -1508,6 +1613,11 @@ ASTNode StreamExpander::hoistInValue(const ASTNode &value,
   }
 
   ASTNode signal = declareHoisted(value, size, scope, hoisted);
+  auto elements = platformArrayElements(source, scope, m_ctx.tree);
+  if (!elements.empty()) {
+    source = elements.size() == 1 ? elements.front() : makeList(elements, value);
+    hoistInValue(source, scope, hoisted);
+  }
   hoisted.streams.push_back(std::make_shared<StreamNode>(
       source, signal, value->getFilename().c_str(), value->getLine(),
       value->getColumn()));
@@ -1528,151 +1638,6 @@ ASTNode StreamExpander::declareHoisted(const ASTNode &value, int size,
   hoisted.declarations.push_back(decl);
   return std::make_shared<EntityNode>(name, file.c_str(), value->getLine(),
                                       value->getColumn());
-}
-
-// A stream carries one value to one name, or to and from calls. The rest is
-// split into streams that do: `AudioIn >> AudioOut` becomes
-// `AudioIn[0] >> AudioOut[0]; AudioIn[1] >> AudioOut[1]`, and `X >> [A, B]`
-// becomes `X >> A; X >> B`. Next to a call, a signal stands in for the platform
-// array or the list. A source with fewer values repeats them: a single value
-// goes to every element.
-void StreamExpander::splitArraysAndLists(
-    const std::shared_ptr<StreamNode> &stream, const ScopeStack &scope,
-    std::vector<ASTNode> &declarations, std::vector<ASTNode> &streams) {
-  const ASTNode &tree = m_ctx.tree;
-  // With the declarations made by hoisting, which are not in the tree yet
-  ScopeStack fullScope = scope;
-  fullScope.push_back({nullptr, declarations});
-
-  auto makeStream = [&](const ASTNode &from, const ASTNode &to) {
-    return std::make_shared<StreamNode>(from, to, stream->getFilename().c_str(),
-                                        stream->getLine(), stream->getColumn());
-  };
-  auto isList = [](const ASTNode &node) {
-    return node && node->getNodeType() == AST::List;
-  };
-
-  // `X >> [A, B] >> Call()` is `X >> [A, B]; [A, B] >> Call()`
-  std::shared_ptr<StreamNode> last = stream;
-  while (last->getRight() && last->getRight()->getNodeType() == AST::Stream) {
-    auto next = std::static_pointer_cast<StreamNode>(last->getRight());
-    const ASTNode member = next->getLeft();
-    if ((isList(member) || isList(last->getLeft())) &&
-        !targetElements(member, fullScope, tree).empty()) {
-      auto rest = makeStream(member->deepCopy(), next->getRight());
-      last->setRight(member);
-      splitArraysAndLists(stream, scope, declarations, streams);
-      splitArraysAndLists(rest, scope, declarations, streams);
-      return;
-    }
-    last = next;
-  }
-
-  const ASTNode source = stream->getLeft();
-  const ASTNode sink = last->getRight();
-  const int reads =
-      platformArraySize(source, PlatformAccess::Read, scope, tree);
-  const int writes = platformArraySize(sink, PlatformAccess::Write, scope, tree);
-  const bool direct = last == stream;
-  if (reads == 0 && writes == 0 && !isList(sink) &&
-      !(direct && isList(source))) {
-    streams.push_back(stream);
-    return;
-  }
-
-  auto declareStandIn = [&](const ASTNode &value, int size) {
-    Hoisted standIn;
-    ASTNode signal = declareHoisted(value, size, scope, standIn);
-    declarations.push_back(standIn.declarations.front());
-    fullScope.back().second = declarations;
-    return signal;
-  };
-
-  const std::vector<ASTNode> targets = targetElements(sink, fullScope, tree);
-  if (direct) {
-    std::vector<ASTNode> values = memberElements(source, fullScope, tree);
-    if (!values.empty() && !targets.empty() &&
-        targets.size() % values.size() == 0) {
-      auto usesTarget = [&](const ASTNode &value) {
-        return std::any_of(targets.begin(), targets.end(),
-                           [&](const ASTNode &target) {
-                             return usesName(value,
-                                             ASTQuery::getNodeName(target));
-                           });
-      };
-      // One stream can fill a whole array of variables with constants
-      if (isList(source) && writes == 0 && !isList(sink) &&
-          values.size() == targets.size() &&
-          std::all_of(values.begin(), values.end(),
-                      [&](const ASTNode &value) {
-                        return resolvesToLiteral(value, fullScope, tree);
-                      })) {
-        streams.push_back(stream);
-        return;
-      }
-      std::vector<std::pair<ASTNode, ASTNode>> connections;
-      for (auto &value : values) {
-        // All the values are read before any target is written, so that
-        // `[A, B] >> [B, A]` swaps them, and each is computed only once
-        const bool computedOften = value->getNodeType() == AST::Expression &&
-                                   targets.size() > values.size();
-        if (computedOften || (targets.size() > 1 && usesTarget(value))) {
-          ASTNode signal = declareStandIn(value, 1);
-          connections.push_back({value, signal});
-          value = signal;
-        }
-      }
-      for (size_t i = 0; i < targets.size(); ++i) {
-        connections.push_back(
-            {values[i % values.size()]->deepCopy(), targets[i]});
-      }
-      // The first one keeps the stream: a container that holds only one stream
-      // is not replaced
-      stream->setLeft(connections.front().first);
-      stream->setRight(connections.front().second);
-      streams.push_back(stream);
-      for (size_t i = 1; i < connections.size(); ++i) {
-        streams.push_back(
-            makeStream(connections[i].first, connections[i].second));
-      }
-      return;
-    }
-  }
-
-  if (reads > 0) {
-    ASTNode signal = declareStandIn(source, reads);
-    for (int i = 0; i < reads; ++i) {
-      streams.push_back(makeStream(elementOf(source, i, fullScope, tree),
-                                   elementOf(signal, i, fullScope, tree)));
-    }
-    stream->setLeft(signal);
-  }
-  streams.push_back(stream);
-  if (targets.empty() || (writes == 0 && !isList(sink))) {
-    return;
-  }
-  const ASTNode call = last->getLeft();
-  const int values = CodeAnalysis::getNodeNumOutputs(call, fullScope, tree);
-  if (values <= 0 || targets.size() % size_t(values) != 0) {
-    return; // Reported as a size mismatch later
-  }
-  // A call can write its outputs straight to as many variables
-  bool writesPlatform = false;
-  for (const auto &target : targets) {
-    writesPlatform |= platformAccess(target, fullScope, tree) !=
-                      PlatformAccess::None;
-  }
-  if (!writesPlatform && call->getNodeType() == AST::Function &&
-      targets.size() == size_t(values)) {
-    return;
-  }
-  ASTNode signal = declareStandIn(sink, values);
-  last->setRight(signal);
-  for (size_t i = 0; i < targets.size(); ++i) {
-    streams.push_back(makeStream(
-        elementOf(signal, int(i % size_t(values)), fullScope, tree),
-        targets[i]));
-  }
 }
 
 // The reaction may run in another domain of the module than the call that

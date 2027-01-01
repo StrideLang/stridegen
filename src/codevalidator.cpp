@@ -2132,6 +2132,62 @@ CodeValidator::findPersistenceAndPreviousErrors(const ASTNode &tree) {
         }
       };
 
+  // The .previous reads in the inline reactions and loops a node calls. Their
+  // bodies run in place and name the entities of the container around them,
+  // so its rules hold for these reads too.
+  std::function<void(const ASTNode &, std::vector<ASTNode> &,
+                     const ScopeStack &)>
+      collectInlinePrevious = [&](const ASTNode &node,
+                                  std::vector<ASTNode> &out,
+                                  const ScopeStack &scope) {
+        if (!node) {
+          return;
+        }
+        if (node->getNodeType() == AST::List) {
+          for (const auto &c : node->getChildren()) {
+            collectInlinePrevious(c, out, scope);
+          }
+          return;
+        }
+        if (node->getNodeType() != AST::Function) {
+          return;
+        }
+        auto body = ASTQuery::findDeclarationForNode(node, scope, tree);
+        if (!body || !body->getCompilerProperty("anonymous") ||
+            (body->getEntityType() != "reaction" &&
+             body->getEntityType() != "loop")) {
+          return;
+        }
+        auto streams = body->getPropertyValue("streams");
+        if (!streams) {
+          return;
+        }
+        std::set<std::string> locals;
+        ScopeStack innerScope = scope;
+        if (auto ents = body->getPropertyValue("entities")) {
+          innerScope.push_back({body, ents->getChildren()});
+          for (const auto &ent : ents->getChildren()) {
+            locals.insert(ASTQuery::getNodeName(ent));
+          }
+        }
+        std::vector<ASTNode> found;
+        collectPrevious(streams, found, /*descendIntoDecls=*/false);
+        for (const auto &s : streams->getChildren()) {
+          if (!s || s->getNodeType() != AST::Stream) {
+            continue;
+          }
+          StreamNodeIterator it(std::static_pointer_cast<StreamNode>(s));
+          while (auto n = it.next()) {
+            collectInlinePrevious(n, found, innerScope);
+          }
+        }
+        for (const auto &pn : found) {
+          if (!locals.count(ASTQuery::getNodeName(pn))) {
+            out.push_back(pn);
+          }
+        }
+      };
+
   // Collect entity names written by a stream (and by any reaction/loop it calls)
   std::function<void(const ASTNode &, std::set<std::string> &,
                      const ScopeStack &)>
@@ -2200,6 +2256,7 @@ CodeValidator::findPersistenceAndPreviousErrors(const ASTNode &tree) {
         if (isFirst) {
           std::vector<ASTNode> prevNodes;
           collectPrevious(node, prevNodes, /*descendIntoDecls=*/false);
+          collectInlinePrevious(node, prevNodes, scope);
           for (const auto &pn : prevNodes) {
             const std::string name = ASTQuery::getNodeName(pn);
             auto found = writtenAtLine.find(name);
@@ -2219,9 +2276,13 @@ CodeValidator::findPersistenceAndPreviousErrors(const ASTNode &tree) {
           // Mid-stream / target node: function properties and array indices are
           // reads, so check .previous against writes so far (including earlier
           // nodes in this same stream), then record writes.
-          if (node->getNodeType() == AST::Function) {
+          if (node->getNodeType() == AST::Function ||
+              node->getNodeType() == AST::List) {
             std::vector<ASTNode> prevNodes;
-            collectPrevious(node, prevNodes, /*descendIntoDecls=*/false);
+            if (node->getNodeType() == AST::Function) {
+              collectPrevious(node, prevNodes, /*descendIntoDecls=*/false);
+            }
+            collectInlinePrevious(node, prevNodes, scope);
             for (const auto &pn : prevNodes) {
               const std::string name = ASTQuery::getNodeName(pn);
               auto found = writtenAtLine.find(name);
@@ -2314,6 +2375,19 @@ CodeValidator::findPersistenceAndPreviousErrors(const ASTNode &tree) {
               std::vector<ASTNode> prevNodes;
               collectPrevious(streamsList, prevNodes,
                               /*descendIntoDecls=*/true);
+              ScopeStack innerScope = scope;
+              if (entitiesList) {
+                innerScope.push_back({decl, entitiesList->getChildren()});
+              }
+              for (const auto &s : streamsList->getChildren()) {
+                if (!s || s->getNodeType() != AST::Stream) {
+                  continue;
+                }
+                StreamNodeIterator it(std::static_pointer_cast<StreamNode>(s));
+                while (auto n = it.next()) {
+                  collectInlinePrevious(n, prevNodes, innerScope);
+                }
+              }
               for (const auto &pn : prevNodes) {
                 const std::string name = ASTQuery::getNodeName(pn);
                 if (portEntities.count(name)) {

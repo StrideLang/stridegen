@@ -346,11 +346,16 @@ void ConnectionAndDependencyAnalyzer::storeDeclarationsForNode(
       auto internalStreams = decl->getPropertyValue("streams");
       auto internalEntities = decl->getPropertyValue("entities");
       std::vector<ASTNode> entitiesList;
+      // Reactions and loops see everything around them, however deep they are
+      // nested. A module only sees its own entities.
+      const bool seesOuterScopes = decl->getEntityType() == "reaction" ||
+                                   decl->getEntityType() == "loop";
       if (internalEntities) {
         if (internalEntities->getNodeType() == AST::List) {
+          ScopeStack childScope = seesOuterScopes ? scopeStack : ScopeStack{};
+          childScope.push_back({node, internalEntities->getChildren()});
           for (const auto &child : internalEntities->getChildren()) {
-            storeDeclarationsForNode(
-                child, {{node, internalEntities->getChildren()}}, m_ctx.tree);
+            storeDeclarationsForNode(child, childScope, m_ctx.tree);
             if (child && (child->getNodeType() == AST::Declaration ||
                           child->getNodeType() == AST::ArrayDeclaration)) {
               entitiesList.push_back(child);
@@ -364,12 +369,7 @@ void ConnectionAndDependencyAnalyzer::storeDeclarationsForNode(
           entitiesList.push_back(internalEntities);
         }
       }
-      ScopeStack stack;
-      if ((decl->getEntityType() == "reaction" ||
-           decl->getEntityType() == "loop") &&
-          !scopeStack.empty()) {
-        stack.push_back(scopeStack.back());
-      }
+      ScopeStack stack = seesOuterScopes ? scopeStack : ScopeStack{};
       stack.push_back({decl, entitiesList});
       if (internalStreams && internalStreams->getNodeType() == AST::List) {
         for (const auto &sNode : internalStreams->getChildren()) {
@@ -1081,6 +1081,29 @@ void ConnectionAndDependencyAnalyzer::analyzePersistence() {
 void ConnectionAndDependencyAnalyzer::markNodePersistence(
     const ASTNode &streamsList, ScopeStack &scope, const ASTNode &tree) {
   PersistenceState state;
+  // A module reads the switches that reset its entities before its streams run
+  auto owner = scope.empty() ? nullptr : scope.back().first;
+  if (owner && owner->getNodeType() == AST::Declaration &&
+      std::static_pointer_cast<DeclarationNode>(owner)->getEntityType() ==
+          "module") {
+    for (const auto &entity : scope.back().second) {
+      if (!entity || (entity->getNodeType() != AST::Declaration &&
+                      entity->getNodeType() != AST::ArrayDeclaration)) {
+        continue;
+      }
+      auto reset = std::static_pointer_cast<DeclarationNode>(entity)
+                       ->getPropertyValue("reset");
+      if (!reset || reset->getNodeType() != AST::Entity) {
+        continue;
+      }
+      auto resetDecl =
+          ASTQuery::findDeclarationForNode(reset, {scope.back()}, nullptr);
+      if (resetDecl && resetDecl->getEntityType() == "switch") {
+        state.readSet.insert(resetDecl);
+        state.dynamicReadSet.insert(resetDecl);
+      }
+    }
+  }
   resolvePersistenceRecursive(streamsList, scope, tree, m_ctx.tree, state,
                               /*isUnconditional=*/true);
 }

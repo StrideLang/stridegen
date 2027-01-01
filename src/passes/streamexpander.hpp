@@ -69,6 +69,11 @@ private:
   void hoistInContainer(const ASTNode &container,
                         const std::shared_ptr<DeclarationNode> &owner,
                         const ScopeStack &scope);
+  // Splits a stream that reads or writes several platform entities, or that
+  // writes to a list. Returns the streams that replace it, in order.
+  std::vector<ASTNode>
+  connectArraysAndLists(const std::shared_ptr<StreamNode> &stream,
+                        const ScopeStack &scope, Hoisted &hoisted);
   void hoistInStream(const std::shared_ptr<StreamNode> &stream,
                      const ScopeStack &scope, Hoisted &hoisted);
   // Hoists from the property values of the calls in a stream member
@@ -80,12 +85,6 @@ private:
   // Declares a signal for the result of value. Returns the entity naming it.
   ASTNode declareHoisted(const ASTNode &value, int size,
                          const ScopeStack &scope, Hoisted &hoisted);
-  // Appends the stream to streams, split into one for each element of a list
-  // or of a platform array (AudioIn, AudioOut) named without an index
-  void splitArraysAndLists(const std::shared_ptr<StreamNode> &stream,
-                           const ScopeStack &scope,
-                           std::vector<ASTNode> &declarations,
-                           std::vector<ASTNode> &streams);
   // Puts a signal between a call and the reaction it triggers
   void nameReactionTriggers(const std::shared_ptr<StreamNode> &stream,
                             const ScopeStack &scope, Hoisted &hoisted);
