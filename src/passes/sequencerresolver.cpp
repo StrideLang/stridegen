@@ -684,7 +684,8 @@ void SequencerResolver::lowerSingleSequencer(
     const std::shared_ptr<DeclarationNode> &decl,
     std::vector<ASTNode> &newNodes) {
   const std::string seqName = decl->getName();
-  const char *file = decl->getFilename().c_str();
+  const std::string fileName = decl->getFilename();
+  const char *file = fileName.c_str();
   int line = decl->getLine();
   const std::string prefix = "__" + seqName + "_";
 
@@ -1708,7 +1709,8 @@ void SequencerResolver::lowerSequencers() {
   // Rewrite any external references (e.g. Seq.running, Seq.done, Seq.index)
   for (const auto &decl : sequencers) {
     const std::string seqName = decl->getName();
-    const char *file = decl->getFilename().c_str();
+    const std::string fileName = decl->getFilename();
+    const char *file = fileName.c_str();
     int line = decl->getLine();
     std::vector<TableInfo> emptyParams;
     rewriteMemberAccesses(m_ctx.tree, seqName, emptyParams, file, line);
