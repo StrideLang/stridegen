@@ -936,8 +936,7 @@ std::vector<LangError> StreamOrder::warnings(const ASTNode &tree,
         }
       }
     }
-    const bool isDomain = containerType == "_domainDefinition" ||
-                          containerType == "gameDefinition";
+    const bool isDomain = ASTQuery::isDomain(container.decl);
     if (isDomain) {
       domainRate = ASTQuery::getDomainDefaultRate(container.decl);
     }

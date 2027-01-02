@@ -36,13 +36,22 @@ bool isI2cCoreModuleCall(const std::shared_ptr<FunctionNode> &func) {
   return !ns.empty() && ns.back() == "I2c";
 }
 
-// Any call to an I2c::* module OR any peripheral driver module passing
-// `device: <i2cDevice>` (e.g. Mpu6050::Temperature(device: Imu)).
-bool isI2cDeviceCall(const std::shared_ptr<FunctionNode> &func) {
-  if (isI2cCoreModuleCall(func)) {
-    return true;
+// Whether a module takes an i2cDevice: it declares one as the entity of its
+// `device` port, as the I2c modules and the chip drivers do. A `device`
+// property of any other module is that module's own business.
+bool takesI2cDevice(const std::shared_ptr<DeclarationNode> &module) {
+  auto entities = module ? module->getPropertyValue("entities") : nullptr;
+  if (!entities || entities->getNodeType() != AST::List) {
+    return false;
   }
-  return func->getPropertyValue("device") != nullptr;
+  for (const auto &item : entities->getChildren()) {
+    if (item && item->getNodeType() == AST::Declaration &&
+        std::static_pointer_cast<DeclarationNode>(item)->getEntityType() ==
+            "i2cDevice") {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::string stripNamespace(const std::string &name) {
@@ -118,6 +127,24 @@ void I2cConfigurator::processI2c() {
     }
   }
 
+  // The modules that take an i2cDevice, found before lowering turns those
+  // entities into signals
+  std::set<std::string> i2cModules;
+  for (const auto &[name, modules] : modulesByName) {
+    for (const auto &module : modules) {
+      if (takesI2cDevice(module)) {
+        i2cModules.insert(name);
+      }
+    }
+  }
+  // Any call to an I2c::* module, or to a driver module that takes an
+  // i2cDevice (e.g. Mpu6050::Temperature(device: Imu))
+  auto isI2cDeviceCall = [&](const std::shared_ptr<FunctionNode> &func) {
+    return isI2cCoreModuleCall(func) ||
+           (func->getPropertyValue("device") &&
+            i2cModules.count(func->getName()));
+  };
+
   // Find all top-level streams in the program, plus streams inside modules
   // reachable from them, paired with the caller's stream for domain lookup.
   struct StreamWork {
@@ -183,6 +210,7 @@ void I2cConfigurator::processI2c() {
   }
 
   bool usesI2cModules = false;
+  ASTNode firstI2cCall;
   std::function<void(const ASTNode &)> scanCalls = [&](const ASTNode &node) {
     if (!node || usesI2cModules) {
       return;
@@ -190,6 +218,7 @@ void I2cConfigurator::processI2c() {
     if (node->getNodeType() == AST::Function &&
         isI2cDeviceCall(std::static_pointer_cast<FunctionNode>(node))) {
       usesI2cModules = true;
+      firstI2cCall = node;
       return;
     }
     if (node->getNodeType() == AST::Stream) {
@@ -213,7 +242,8 @@ void I2cConfigurator::processI2c() {
 
   auto systems = ASTQuery::getSystemNodes(m_ctx.tree);
   if (systems.empty() || systems.front()->hwPlatforms().empty()) {
-    auto where = deviceDecls.empty() ? nullptr : deviceDecls.front();
+    const ASTNode where =
+        deviceDecls.empty() ? firstI2cCall : ASTNode(deviceDecls.front());
     addError(where ? where->getFilename() : m_ctx.tree->getFilename(),
              where ? where->getLine() : 0,
              "i2cDevice and the I2c modules need a board: use <Platform> "
@@ -307,7 +337,23 @@ void I2cConfigurator::processI2c() {
       }
     };
     findDom(s);
-    return domName.empty() ? std::string("RootDomain") : domName;
+    return domName.empty() ? ASTQuery::getRootDomainName(m_ctx.tree) : domName;
+  };
+
+  auto isOneShot = [&](const std::string &name) {
+    if (name == ASTQuery::getRootDomainName(m_ctx.tree)) {
+      return true;
+    }
+    if (auto domain = ASTQuery::findDomainDeclaration(name, m_ctx.tree)) {
+      return ASTQuery::isOneShotDomain(domain);
+    }
+    for (const auto &objects : m_ctx.system->getImportTrees()) {
+      if (auto domain = ASTQuery::findDeclarationByName(
+              name, {{nullptr, objects.second}}, nullptr, {})) {
+        return ASTQuery::isOneShotDomain(domain);
+      }
+    }
+    return false;
   };
 
   // Pack (busId, address) into a positive 15-bit descriptor handle so it fits
@@ -440,10 +486,9 @@ void I2cConfigurator::processI2c() {
     activePorts.insert(resolvedPort);
 
     // Enforce single-domain access per active bus across runtime domains.
-    // RootDomain runs synchronously once at startup before any other domain,
-    // so one-shot sensor initialization in RootDomain cannot race with a
-    // runtime domain.
-    if (domainName != "RootDomain") {
+    // A one-shot domain runs once at startup before any other domain, so
+    // sensor initialization there cannot race with a runtime domain.
+    if (!isOneShot(domainName)) {
       auto [domIt, inserted] = portOwnerDomain.emplace(resolvedPort, domainName);
       if (!inserted && domIt->second != domainName) {
         addError(func->getFilename(), func->getLine(),
@@ -455,7 +500,7 @@ void I2cConfigurator::processI2c() {
     }
 
     // Keep the `device:` property name (mirroring the module's DevicePort) and
-    // set its value to the packed 32-bit descriptor handle `(busId << 16) | addr`.
+    // set its value to the packed descriptor handle (see packHandle).
     std::vector<ASTNode> kept;
     for (const auto &child : func->getChildren()) {
       if (child && child->getNodeType() == AST::Property) {

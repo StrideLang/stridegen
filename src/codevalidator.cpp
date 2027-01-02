@@ -1453,8 +1453,7 @@ std::vector<LangError> CodeValidator::findResourceErrors(ASTNode tree) {
     } else if (node->getNodeType() == AST::Declaration ||
                node->getNodeType() == AST::ArrayDeclaration) {
       auto decl = std::static_pointer_cast<DeclarationNode>(node);
-      if (decl->getEntityType() != "_domainDefinition" &&
-          decl->getEntityType() != "gameDefinition" &&
+      if (!ASTQuery::isDomain(decl) &&
           !decl->getCompilerProperty("framework")) {
         std::string domName =
             stripQualifier(CodeAnalysis::getNodeDomainName(decl, {}, tree));
@@ -3100,8 +3099,7 @@ void CodeValidator::validateNodeRate(const ASTNode &node, const ASTNode &tree) {
   if (node->getNodeType() == AST::Declaration ||
       node->getNodeType() == AST::ArrayDeclaration) {
     auto decl = std::static_pointer_cast<DeclarationNode>(node);
-    if (decl->getEntityType() == "_domainDefinition" ||
-        decl->getEntityType() == "gameDefinition") {
+    if (ASTQuery::isDomain(decl)) {
       for (const char *portListName : {"inputs", "outputs"}) {
         ASTNode portList = decl->getPropertyValue(portListName);
         if (portList && portList->getNodeType() == AST::List) {

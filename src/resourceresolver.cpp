@@ -182,8 +182,9 @@ ResourcePlan::streamDomain(const std::shared_ptr<StreamNode> &stream,
   if (!found.empty()) {
     return found;
   }
-  if (domains.count("RootDomain")) {
-    return "RootDomain";
+  const std::string rootDomain = ASTQuery::getRootDomainName(tree);
+  if (domains.count(rootDomain)) {
+    return rootDomain;
   }
   if (domains.size() == 1) {
     return domains.begin()->first;
@@ -213,7 +214,7 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
     }
     auto decl = std::static_pointer_cast<DeclarationNode>(node);
     const std::string &et = decl->getEntityType();
-    if (et == "_domainDefinition" || et == "gameDefinition") {
+    if (ASTQuery::isDomain(decl)) {
       if (!allDomains.count(decl->getName())) {
         plan.domainOrder.push_back(decl->getName());
       }
@@ -279,8 +280,7 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
       auto decl = std::static_pointer_cast<DeclarationNode>(node);
       // A domainSettings, a test or a setting's value names a domain or a
       // setting without running anything
-      if (decl->getEntityType() != "_domainDefinition" &&
-          decl->getEntityType() != "gameDefinition" &&
+      if (!ASTQuery::isDomain(decl) &&
           decl->getEntityType() != "domainSettings" &&
           decl->getEntityType() != "functionTest" &&
           !isOptionType(decl->getEntityType()) &&
@@ -293,8 +293,9 @@ ResourcePlan ResourceResolver::resolve(ASTNode tree) {
       }
     }
   }
-  if (activeDomainSet.empty() && allDomains.count("RootDomain")) {
-    activeDomainSet.insert("RootDomain");
+  if (const std::string rootDomain = ASTQuery::getRootDomainName(tree);
+      activeDomainSet.empty() && allDomains.count(rootDomain)) {
+    activeDomainSet.insert(rootDomain);
   }
   // Activity reaches parentDomain, preSubdomains and postSubdomains
   {

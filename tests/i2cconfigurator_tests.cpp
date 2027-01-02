@@ -322,3 +322,73 @@ I2c::ReadReg(device: TestI2cRig::Imu reg: 0x75) >> Id;
         hasErrorContaining(resolver.getErrors(), "conflicts with active i2cPort"));
   }
 }
+
+// `device` is a name like any other: only the I2c modules, and modules that
+// pass it on to an i2cDevice, take an I2C device in it. A module of the
+// user's that calls a property "device" needs no board.
+TEST(I2cConfigurator, DevicePropertyOfOtherModulesIsNotI2c) {
+  const std::string module = R"(
+module ReadSensor {
+    ports: [
+        mainOutputPort OutputPort { name: "output" entity: Output }
+        propertyInputPort DevicePort { name: "device" entity: Device }
+    ]
+    entities: [
+        signal Device { type: Int domain: OutputPort.domain default: 0 }
+        signal Output { type: Int domain: OutputPort.domain default: 0 }
+    ]
+    streams: [ Device + 1 >> Output; ]
+}
+)";
+  const std::string streams = R"(
+signal X { type: Int default: 0 domain: PlatformLoopDomain }
+ReadSensor(device: 3) >> X;
+)";
+  I2cTestProject project("other_device");
+  project.write("desktop.stride",
+                "use Desktop version 1.0\n" + module + streams);
+  project.write("board.stride", "use STM32F4 version 1.0 on TestI2cRig\n"
+                                "import TestI2cRig\n" +
+                                    module + streams);
+  for (const char *file : {"desktop.stride", "board.stride"}) {
+    SCOPED_TRACE(file);
+    ASTNode tree = AST::parseFile(project.file(file).c_str());
+    ASSERT_NE(tree, nullptr);
+    ASTFunctions::preprocess(tree);
+    CodeResolver resolver(tree, ASTFunctions::getDefaultStrideRoot());
+    resolver.process();
+    for (const auto &error : resolver.getErrors()) {
+      EXPECT_NE(error.severity, LangError::Error) << error.getErrorText();
+    }
+    EXPECT_TRUE(getActiveI2cPorts(tree).empty());
+  }
+}
+
+// An I2c module without a board is still an error, on the line of the call
+TEST(I2cConfigurator, I2cWithoutABoardNamesTheCall) {
+  I2cTestProject project("no_board");
+  project.write("program.stride", R"(
+use Desktop version 1.0
+
+import I2c
+
+i2cDevice Imu {
+    address: 0x68
+}
+signal X { type: Int default: 0 domain: PlatformLoopDomain }
+I2c::ReadReg8(device: Imu register: 0x75) >> X;
+)");
+  ASTNode tree = AST::parseFile(project.file("program.stride").c_str());
+  ASSERT_NE(tree, nullptr);
+  ASTFunctions::preprocess(tree);
+  CodeResolver resolver(tree, ASTFunctions::getDefaultStrideRoot());
+  resolver.process();
+  bool found = false;
+  for (const auto &error : resolver.getErrors()) {
+    if (error.getErrorText().find("board") != std::string::npos) {
+      found = true;
+      EXPECT_GT(error.lineNumber, 0) << error.getErrorText();
+    }
+  }
+  EXPECT_TRUE(found);
+}

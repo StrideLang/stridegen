@@ -26,8 +26,7 @@ void PolicyVariantResolver::resolvePolicyVariants() {
   for (const auto &child : m_ctx.tree->getChildren()) {
     if (child && child->getNodeType() == AST::Declaration) {
       auto decl = std::static_pointer_cast<DeclarationNode>(child);
-      if (decl->getEntityType() == "_domainDefinition" ||
-          decl->getEntityType() == "gameDefinition") {
+      if (ASTQuery::isDomain(decl)) {
         domains[decl->getName()] = decl;
       }
     }
@@ -69,8 +68,7 @@ void PolicyVariantResolver::resolveForNode(
         for (const auto &n : pair.second) {
           if (n && n->getNodeType() == AST::Declaration) {
             auto decl = std::static_pointer_cast<DeclarationNode>(n);
-            if ((decl->getEntityType() == "_domainDefinition" ||
-                 decl->getEntityType() == "gameDefinition") &&
+            if (ASTQuery::isDomain(decl) &&
                 decl->getName() == shortName) {
               return decl;
             }

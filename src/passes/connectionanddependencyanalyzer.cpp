@@ -26,7 +26,6 @@
 #include <functional>
 #include <iostream>
 #include <map>
-#include <queue>
 #include <set>
 
 using namespace strd;
@@ -397,8 +396,7 @@ void ConnectionAndDependencyAnalyzer::analyzeConnections() {
       continue;
     }
     auto decl = std::static_pointer_cast<DeclarationNode>(node);
-    if (decl->getEntityType() == "_domainDefinition" ||
-        decl->getEntityType() == "gameDefinition") {
+    if (ASTQuery::isDomain(decl)) {
       knownDomains.push_back(decl);
       assert(!decl->getCompilerProperty("domainReads"));
       assert(!decl->getCompilerProperty("domainWrites"));
@@ -1151,7 +1149,7 @@ void ConnectionAndDependencyAnalyzer::analyzeStreamDependencies() {
             CodeAnalysis::getNodeDomainName(stream->getLeft(), scope, m_ctx.tree);
       }
       if (domName.empty()) {
-        domName = "RootDomain";
+        domName = ASTQuery::getRootDomainName(m_ctx.tree);
       }
       if (stream->getRight()) {
         std::string rightDom = CodeAnalysis::getNodeDomainName(
@@ -1222,20 +1220,24 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
     // resource a platformModule declares, "undeclared" for a call with
     // effects it does not name
     std::set<std::string> effects;
-    int64_t rank = 0;
+    // Entities around the reactions and loops it calls that they use
+    std::set<std::string> calledReads;
+    std::set<std::string> calledWrites;
     bool isSubdomainCall = false;
     std::set<size_t> dependencies;
     std::set<size_t> dependents;
   };
 
   // A call's effects: those of a platformModule, or of the calls inside a
-  // module. A platformModule that is pure, or that returns values and
-  // declares no resources, has none.
-  std::function<void(const std::shared_ptr<DeclarationNode> &, int,
-                     std::set<std::string> &)>
+  // module, reaction or loop, and the entities around a reaction or loop
+  // that it reads and writes. A platformModule that is pure, or that returns
+  // values and declares no resources, has none.
+  std::function<void(const std::shared_ptr<DeclarationNode> &,
+                     std::set<const DeclarationNode *> &, StreamInfo &)>
       collectEffects = [&](const std::shared_ptr<DeclarationNode> &decl,
-                           int depth, std::set<std::string> &effects) {
-        if (!decl || depth > 4) {
+                           std::set<const DeclarationNode *> &visited,
+                           StreamInfo &info) {
+        if (!decl || !visited.insert(decl.get()).second) {
           return;
         }
         if (decl->getEntityType() == "platformModule" ||
@@ -1247,21 +1249,24 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
           }
           auto resources = ResourceResolver::resourceList(decl, "resources");
           for (const auto &r : resources) {
-            effects.insert("resource " + r);
+            info.effects.insert("resource " + r);
           }
           auto outputs = decl->getPropertyValue("outputs");
           const bool returnsValues =
               outputs && (outputs->getNodeType() != AST::List ||
                           !outputs->getChildren().empty());
           if (resources.empty() && !returnsValues) {
-            effects.insert("undeclared");
+            info.effects.insert("undeclared");
           }
           return;
         }
-        if (decl->getEntityType() != "module") {
+        const bool usesOutside = decl->getEntityType() == "reaction" ||
+                                 decl->getEntityType() == "loop";
+        if (decl->getEntityType() != "module" && !usesOutside) {
           return;
         }
-        ScopeStack moduleScope;
+        // A reaction or loop sees the entities around it too
+        ScopeStack moduleScope = usesOutside ? scope : ScopeStack{};
         if (auto entities = decl->getPropertyValue("entities")) {
           if (entities->getNodeType() == AST::List) {
             moduleScope.push_back({decl, entities->getChildren()});
@@ -1274,7 +1279,7 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
           if (n->getNodeType() == AST::Function) {
             collectEffects(
                 ASTQuery::findDeclarationForNode(n, moduleScope, m_ctx.tree),
-                depth + 1, effects);
+                visited, info);
           } else if (n->getNodeType() == AST::Array ||
                      n->getNodeType() == AST::Entity) {
             if (auto entDecl = ASTQuery::findDeclarationForNode(n, moduleScope,
@@ -1282,7 +1287,7 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
               if (auto typeDecl = ASTQuery::findTypeDeclarationByName(
                       entDecl->getEntityType(), moduleScope, m_ctx.tree);
                   typeDecl && typeDecl->getEntityType() == "platformEntity") {
-                collectEffects(typeDecl, depth + 1, effects);
+                collectEffects(typeDecl, visited, info);
               }
             }
           }
@@ -1290,7 +1295,56 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
             scan(child);
           }
         };
-        scan(decl->getPropertyValue("streams"));
+        auto body = decl->getPropertyValue("streams");
+        scan(body);
+        if (!usesOutside || !body) {
+          return;
+        }
+        std::set<std::string> own;
+        for (const char *list : {"ports", "entities"}) {
+          if (auto items = decl->getPropertyValue(list)) {
+            for (const auto &item : items->getChildren()) {
+              if (item && (item->getNodeType() == AST::Declaration ||
+                           item->getNodeType() == AST::ArrayDeclaration)) {
+                own.insert(
+                    std::static_pointer_cast<DeclarationNode>(item)->getName());
+              }
+            }
+          }
+        }
+        for (const auto &item : body->getChildren()) {
+          if (!item || item->getNodeType() != AST::Stream) {
+            continue;
+          }
+          StreamNodeIterator it(std::static_pointer_cast<StreamNode>(item));
+          bool first = true;
+          while (auto node = it.next()) {
+            std::vector<std::string> names;
+            const bool isCall = node->getNodeType() == AST::Function;
+            if (isCall) {
+              // A property may be an output port: count it as both
+              for (const auto &prop :
+                   std::static_pointer_cast<FunctionNode>(node)
+                       ->getProperties()) {
+                if (prop && prop->getValue()) {
+                  collectEntityNames(prop->getValue(), names);
+                }
+              }
+            } else {
+              collectEntityNames(node, names);
+            }
+            for (const auto &name : names) {
+              if (own.count(name)) {
+                continue;
+              }
+              info.calledReads.insert(name);
+              if (!first || isCall) {
+                info.calledWrites.insert(name);
+              }
+            }
+            first = false;
+          }
+        }
       };
 
   std::vector<StreamInfo> streamInfos;
@@ -1316,7 +1370,8 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
         if (funcDecl && funcDecl->getEntityType() == "_domainDefinition") {
           info.isSubdomainCall = true;
         }
-        collectEffects(funcDecl, 0, info.effects);
+        std::set<const DeclarationNode *> visited;
+        collectEffects(funcDecl, visited, info);
         std::set<std::string> outputPortProps;
         if (funcDecl) {
           if (auto portsList = funcDecl->getPropertyValue("ports")) {
@@ -1357,7 +1412,8 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
             if (auto typeDecl = ASTQuery::findTypeDeclarationByName(
                     entDecl->getEntityType(), scope, m_ctx.tree);
                 typeDecl && typeDecl->getEntityType() == "platformEntity") {
-              collectEffects(typeDecl, 0, info.effects);
+              std::set<const DeclarationNode *> visited;
+              collectEffects(typeDecl, visited, info);
             }
           }
         }
@@ -1381,8 +1437,7 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
         (containerDecl->getNodeType() == AST::Declaration ||
          containerDecl->getNodeType() == AST::ArrayDeclaration)) {
       auto cDecl = std::static_pointer_cast<DeclarationNode>(containerDecl);
-      if (cDecl->getEntityType() == "_domainDefinition" ||
-          cDecl->getEntityType() == "gameDefinition") {
+      if (ASTQuery::isDomain(cDecl)) {
         info.rate = ASTQuery::getDomainDefaultRate(cDecl);
       } else if (ASTNode domNode =
                      CodeAnalysis::getNodeDomain(cDecl, scope, m_ctx.tree)) {
@@ -1398,15 +1453,15 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
   }
 
   // Text order means something (doc/compiler/stream-order-plan.md): a
-  // stream keeps its place relative to every earlier stream it shares an
-  // entity or an effect with. A read below a write sees this tick's value, a
-  // read above it the previous tick's, so for i < j, i runs first when
+  // read below a write sees this tick's value, a read above it the previous
+  // tick's. The edges say which streams can't pass each other, for
+  // StreamOrder's advice on moving one. For i < j, there is one when
   //   - j reads what i writes,
   //   - j writes what i reads,
   //   - both write the same entity,
   //   - both act on the same resource, or both have undeclared effects,
   //   - either one calls a subdomain.
-  // Every edge points forward, so the graph has no cycles.
+  // What a called reaction or loop does to the entities around it counts.
   auto intersects = [](const std::set<std::string> &a,
                        const std::set<std::string> &b) {
     for (const auto &x : a) {
@@ -1425,6 +1480,14 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
                           intersects(a.writes, b.reads) ||
                           intersects(a.reads, b.writes) ||
                           intersects(a.writes, b.writes) ||
+                          intersects(a.calledWrites, b.reads) ||
+                          intersects(a.calledWrites, b.writes) ||
+                          intersects(a.calledReads, b.writes) ||
+                          intersects(b.calledWrites, a.reads) ||
+                          intersects(b.calledWrites, a.writes) ||
+                          intersects(b.calledReads, a.writes) ||
+                          intersects(a.calledWrites, b.calledReads) ||
+                          intersects(a.calledReads, b.calledWrites) ||
                           intersects(a.effects, b.effects);
       if (hasDep) {
         streamInfos[j].dependencies.insert(i);
@@ -1432,33 +1495,6 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
       }
     }
   }
-
-  std::vector<size_t> inDegree(streamInfos.size(), 0);
-  std::queue<size_t> q;
-  for (size_t i = 0; i < streamInfos.size(); ++i) {
-    inDegree[i] = streamInfos[i].dependencies.size();
-    if (inDegree[i] == 0) {
-      streamInfos[i].rank = 0;
-      q.push(i);
-    }
-  }
-
-  size_t visited = 0;
-  while (!q.empty()) {
-    size_t curr = q.front();
-    q.pop();
-    ++visited;
-    for (size_t succ : streamInfos[curr].dependents) {
-      streamInfos[succ].rank =
-          std::max(streamInfos[succ].rank, streamInfos[curr].rank + 1);
-      if (--inDegree[succ] == 0) {
-        q.push(succ);
-      }
-    }
-  }
-
-  assert(visited == streamInfos.size() && "edges only point forward");
-  (void)visited;
 
   for (const auto &info : streamInfos) {
     auto readList = std::make_shared<ListNode>(__FILE__, __LINE__);
@@ -1484,29 +1520,16 @@ void ConnectionAndDependencyAnalyzer::analyzeContainerStreamDependencies(
       depndList->addChild(streamInfos[d].stream);
     }
     info.stream->setCompilerProperty("dependents", depndList);
-
-    info.stream->setCompilerProperty(
-        "topologicalRank",
-        std::make_shared<ValueNode>(info.rank, __FILE__, __LINE__));
   }
 
-  std::vector<size_t> sortedIndices(streamInfos.size());
-  for (size_t i = 0; i < streamInfos.size(); ++i) {
-    sortedIndices[i] = i;
-  }
-  std::sort(sortedIndices.begin(), sortedIndices.end(),
-            [&](size_t a, size_t b) {
-              if (streamInfos[a].rank != streamInfos[b].rank) {
-                return streamInfos[a].rank < streamInfos[b].rank;
-              }
-              return a < b;
-            });
-
+  // The streams run in the order they are written, which every edge above
+  // agrees with. Moving the ones without an edge would gain nothing, and
+  // would make the order depend on the edges being complete.
   auto stagesList = std::make_shared<ListNode>(__FILE__, __LINE__);
   std::shared_ptr<ListNode> currentStage;
   double currentStageRate = -999.0;
 
-  for (size_t idx : sortedIndices) {
+  for (size_t idx = 0; idx < streamInfos.size(); ++idx) {
     double streamRate = streamInfos[idx].rate;
     const bool canCoalesce = (currentStage != nullptr) &&
                              (std::abs(streamRate - currentStageRate) < 1e-9);

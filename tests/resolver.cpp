@@ -1016,9 +1016,9 @@ Y >> X;
             (std::vector<std::string>{"B", "C", "X"}));
 }
 
-// Streams that share nothing may still run in any order: here the one with
-// no dependencies runs first
-TEST(Resolver, StreamOrderIndependentStreamsMayMove) {
+// Streams that share nothing keep the order they are written in too: what runs
+// is what the text says, and adding a stream can't move another
+TEST(Resolver, StreamOrderIndependentStreamsKeepTextOrder) {
   std::string code = R"(
 _domainDefinition OrderDom { rate: 100 }
 signal A { type: Int default: 0 domain: OrderDom }
@@ -1032,7 +1032,54 @@ B >> C;
 D >> E;
 )";
   EXPECT_EQ(streamRunOrder(code, "OrderDom"),
-            (std::vector<std::string>{"B", "E", "C"}));
+            (std::vector<std::string>{"B", "C", "E"}));
+}
+
+// Effects made inside what a stream calls are effects too, however deep: a
+// reaction's, a loop's, and a module's within modules within modules
+TEST(Resolver, StreamOrderEffectsInsideCallsKeepTextOrder) {
+  std::string modules;
+  for (int i = 2; i <= 8; ++i) {
+    const std::string n = std::to_string(i);
+    modules += "module Deep" + n + R"( {
+    ports: [ mainInputPort InputPort { entity: Input } ]
+    entities: [ signal Input { type: Int domain: InputPort.domain } ]
+    streams: [ Input >> Deep)" + std::to_string(i - 1) + "(); ]\n}\n";
+  }
+  const std::string code = R"(
+_domainDefinition OrderDom { rate: 100 }
+platformModule Poke { inputs: [Int] outputs: [] }
+signal A { type: Int default: 0 domain: OrderDom }
+signal B { type: Int default: 0 domain: OrderDom }
+signal C { type: Int default: 0 domain: OrderDom }
+signal X { type: Int default: 0 domain: OrderDom }
+signal Y { type: Int default: 0 domain: OrderDom }
+switch Big { default: off domain: OrderDom }
+reaction SetX { streams: [ 5 >> X; ] }
+loop Count {
+    entities: [ switch Done { default: off } trigger Reset {} ]
+    onExecution: Reset
+    terminateWhen: Done
+    streams: [ 7 >> Poke(); on >> Done; ]
+}
+module Deep1 {
+    ports: [ mainInputPort InputPort { entity: Input } ]
+    entities: [ signal Input { type: Int domain: InputPort.domain } ]
+    streams: [ Input >> Poke(); ]
+}
+)" + modules + R"(
+A + 1 >> B;
+B >> C;
+Big >> SetX();
+X >> Y;
+Big >> Count();
+C >> Deep8();
+A >> Poke();
+)";
+  ASTNode tree;
+  EXPECT_EQ(streamRunOrder(code, "OrderDom", &tree),
+            (std::vector<std::string>{"B", "C", "SetX", "Y", "Count", "Deep8",
+                                      "Poke"}));
 }
 
 // A persistent entity (written in part, then read at any index) is still
@@ -1077,9 +1124,8 @@ C >> Nudge();
             (std::vector<std::string>{"B", "Poke", "Nudge"}));
 }
 
-// Calls on one resource keep their text order; calls on different resources
-// may move
-TEST(Resolver, StreamOrderCallsOnOneResourceKeepTextOrder) {
+// Calls keep their text order, on one resource or on several
+TEST(Resolver, StreamOrderCallsKeepTextOrder) {
   std::string code = R"(
 _domainDefinition OrderDom { rate: 100 }
 resource _BusA { dependsOn: [] exclusive: off }
@@ -1098,11 +1144,10 @@ C >> WriteA2();
 D >> WriteB();
 )";
   EXPECT_EQ(streamRunOrder(code, "OrderDom"),
-            (std::vector<std::string>{"B", "WriteB", "WriteA", "WriteA2"}));
+            (std::vector<std::string>{"B", "WriteA", "WriteA2", "WriteB"}));
 }
 
-// --show-order's report: run order, source lines, reads and writes, and
-// the text position of a stream the scheduler moved
+// --show-order's report: run order, source lines, reads and writes
 TEST(Resolver, StreamOrderReport) {
   std::string code = R"(
 _domainDefinition OrderDom { rate: 100 }
@@ -1118,16 +1163,13 @@ D >> E;
 )";
   ASTNode tree;
   ASSERT_EQ(streamRunOrder(code, "OrderDom", &tree),
-            (std::vector<std::string>{"B", "E", "C"}));
+            (std::vector<std::string>{"B", "C", "E"}));
   const std::string report = StreamOrder::report(tree);
   EXPECT_NE(report.find("domain OrderDom"), std::string::npos) << report;
   EXPECT_NE(report.find("1. line 9: A >> B;"), std::string::npos) << report;
-  EXPECT_NE(report.find("2. line 11: D >> E;   [written 3rd]"),
-            std::string::npos)
-      << report;
-  EXPECT_NE(report.find("3. line 10: B >> C;   [written 2nd]"),
-            std::string::npos)
-      << report;
+  EXPECT_NE(report.find("2. line 10: B >> C;"), std::string::npos) << report;
+  EXPECT_NE(report.find("3. line 11: D >> E;"), std::string::npos) << report;
+  EXPECT_EQ(report.find("[written"), std::string::npos) << report;
   EXPECT_NE(report.find("reads: B   writes: C"), std::string::npos) << report;
 
   // The same as data, for editors
@@ -1136,13 +1178,13 @@ D >> E;
   EXPECT_EQ(containers[0].kind, "domain");
   EXPECT_EQ(containers[0].name, "OrderDom");
   ASSERT_EQ(containers[0].streams.size(), 3u);
-  const auto &moved = containers[0].streams[1];
-  EXPECT_EQ(moved.line, 11);
-  EXPECT_EQ(moved.text, "D >> E;");
-  EXPECT_EQ(moved.textPosition, 2u);
-  EXPECT_EQ(moved.reads, (std::vector<std::string>{"D"}));
-  EXPECT_EQ(moved.writes, (std::vector<std::string>{"E"}));
-  EXPECT_EQ(containers[0].streams[2].textPosition, 1u);
+  const auto &last = containers[0].streams[2];
+  EXPECT_EQ(last.line, 11);
+  EXPECT_EQ(last.text, "D >> E;");
+  EXPECT_EQ(last.textPosition, 2u);
+  EXPECT_EQ(last.reads, (std::vector<std::string>{"D"}));
+  EXPECT_EQ(last.writes, (std::vector<std::string>{"E"}));
+  EXPECT_EQ(containers[0].streams[1].textPosition, 1u);
 }
 
 // --warn-order: a read above the write gets the previous tick's value, and
@@ -1455,8 +1497,8 @@ state Child {
             (std::vector<std::string>{"ToBusy", "AlsoBusy", "20", "Idle"}));
 }
 
-// A pure platform call has no effects to order
-TEST(Resolver, StreamOrderPureCallsMayMove) {
+// Pure platform calls keep their text order like the rest
+TEST(Resolver, StreamOrderPureCallsKeepTextOrder) {
   std::string code = R"(
 _domainDefinition OrderDom { rate: 100 }
 platformModule Twice { inputs: [Int] outputs: [Int] pure: on }
@@ -1471,7 +1513,7 @@ B >> Twice() >> C;
 D >> Twice() >> E;
 )";
   EXPECT_EQ(streamRunOrder(code, "OrderDom"),
-            (std::vector<std::string>{"B", "E", "C"}));
+            (std::vector<std::string>{"B", "C", "E"}));
 }
 
 TEST(Resolver, PlatformPolicyManagerDirect) {
@@ -2005,4 +2047,58 @@ switch Go { default: on }
 Go >> reaction { X.previous >> Y; };
 )");
   EXPECT_EQ(count(errors, LangError::PreviousAfterWrite), 1);
+}
+
+// What a domain is comes from its type, not from a list of names: a type that
+// inherits _DomainDefinition declares domains (GameSchema's gameDefinition is
+// one), and the root domain is the one-shot domain without a parent that the
+// framework declares.
+TEST(Resolver, DomainsAreRecognizedByTheirType) {
+  const std::string fileName = "temp_domain_types.stride";
+  {
+    std::ofstream out(fileName);
+    out << R"(
+type MyDomainType {
+    typeName: "myDomain"
+    inherits: _DomainDefinition
+    properties: []
+}
+type MySubDomainType {
+    typeName: "mySubDomain"
+    inherits: MyDomainType
+    properties: []
+}
+myDomain Mine { rate: 100 }
+mySubDomain Derived { rate: 100 }
+myDomain Once { rate: -1 }
+signal X { type: Int default: 0 domain: RootDomain }
+1 >> X;
+)";
+  }
+  ASTNode tree = AST::parseFile(fileName.c_str());
+  std::remove(fileName.c_str());
+  ASSERT_NE(tree, nullptr);
+  tree->addChild(
+      std::make_shared<SystemNode>("Desktop", 1, 0, __FILE__, __LINE__));
+  ASTFunctions::preprocess(tree);
+  CodeResolver resolver(tree, ASTFunctions::getDefaultStrideRoot());
+  resolver.process();
+
+  ScopeStack scope;
+  auto isDomain = [&](const std::string &name) {
+    return ASTQuery::isDomain(
+        ASTQuery::findDeclarationByName(name, scope, tree));
+  };
+  EXPECT_TRUE(isDomain("Mine"));
+  EXPECT_TRUE(isDomain("Derived"));
+  EXPECT_TRUE(isDomain("Once"));
+  EXPECT_FALSE(isDomain("X"));
+  EXPECT_FALSE(isDomain("MyDomainType"));
+  auto domain = [&](const std::string &name) {
+    return ASTQuery::findDeclarationByName(name, scope, tree);
+  };
+  EXPECT_TRUE(ASTQuery::isOneShotDomain(domain("Once")));
+  EXPECT_FALSE(ASTQuery::isOneShotDomain(domain("Mine")));
+  // The framework's, not the program's own one-shot domain
+  EXPECT_EQ(ASTQuery::getRootDomainName(tree), "RootDomain");
 }

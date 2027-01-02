@@ -854,8 +854,9 @@ ASTNode CodeAnalysis::getNodeDomain(const ASTNode &node,
 
 namespace {
 std::string pioOperationOf(const std::shared_ptr<DeclarationNode> &decl,
-                           const ASTNode &tree, int depth) {
-  if (!decl || depth > 4) {
+                           const ASTNode &tree,
+                           std::set<const DeclarationNode *> &visited) {
+  if (!decl || !visited.insert(decl.get()).second) {
     return {};
   }
   if (decl->getEntityType() == "platformModule") {
@@ -891,7 +892,7 @@ std::string pioOperationOf(const std::shared_ptr<DeclarationNode> &decl,
     }
     if (node->getNodeType() == AST::Function) {
       auto callee = ASTQuery::findDeclarationForNode(node, scope, tree);
-      found = pioOperationOf(callee, tree, depth + 1);
+      found = pioOperationOf(callee, tree, visited);
       return;
     }
     for (const auto &child : node->getChildren()) {
@@ -909,8 +910,9 @@ std::string CodeAnalysis::pioOperation(const std::shared_ptr<FunctionNode> &call
   if (!call) {
     return {};
   }
+  std::set<const DeclarationNode *> visited;
   return pioOperationOf(ASTQuery::findDeclarationForNode(call, scope, tree),
-                        tree, 0);
+                        tree, visited);
 }
 
 bool CodeAnalysis::suspendsDomain(

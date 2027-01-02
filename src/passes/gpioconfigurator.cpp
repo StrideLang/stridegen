@@ -189,7 +189,7 @@ void GpioConfigurator::processGpio() {
     }
     auto domDecl = std::static_pointer_cast<DeclarationNode>(child);
     const std::string &et = domDecl->getEntityType();
-    if (et != "_domainDefinition" && et != "gameDefinition") {
+    if (!ASTQuery::isDomain(domDecl)) {
       continue;
     }
     if (auto trigProp = domDecl->getPropertyValue("trigger")) {
@@ -239,12 +239,13 @@ void GpioConfigurator::processGpio() {
 
   auto writes = HardwareResolver::pinSetupWrites(*hardware, configs);
   if (!writes.empty()) {
+    const std::string rootName = ASTQuery::getRootDomainName(m_ctx.tree);
     auto rootDomain =
-        ASTQuery::findDeclarationByName("RootDomain", {}, m_ctx.tree, {});
+        ASTQuery::findDeclarationByName(rootName, {}, m_ctx.tree, {});
     if (!rootDomain) {
       for (const auto &objects : m_ctx.system->getImportTrees()) {
         rootDomain = ASTQuery::findDeclarationByName(
-            "RootDomain", {{nullptr, objects.second}}, nullptr, {});
+            rootName, {{nullptr, objects.second}}, nullptr, {});
         if (rootDomain) {
           m_ctx.tree->addChild(rootDomain);
           break;
@@ -328,8 +329,7 @@ void GpioConfigurator::processGpio() {
       return;
     }
     auto d = std::static_pointer_cast<DeclarationNode>(n);
-    if (d->getEntityType() != "_domainDefinition" &&
-        d->getEntityType() != "gameDefinition") {
+    if (!ASTQuery::isDomain(d)) {
       return;
     }
     if (auto execProp = d->getPropertyValue("execution")) {

@@ -54,6 +54,10 @@ private:
                        const std::string &propName, const char *file, int line);
   bool resolveSwitchOption(const ASTNode &node, bool defaultVal);
   std::shared_ptr<DeclarationNode> resolveDomainDecl(const std::string &name);
+  // The domain of a timer-backed sequencer without domain:, from its
+  // timerDomain: or that property's default in the sequencer type
+  std::shared_ptr<DeclarationNode>
+  resolveTimerDomain(const std::shared_ptr<DeclarationNode> &decl);
   ASTNode resolveDomainRateExpr(const std::shared_ptr<DeclarationNode> &domDecl,
                                 bool &isValidPositiveRate);
   TableInfo resolveTableInfo(const ASTNode &tableNode,

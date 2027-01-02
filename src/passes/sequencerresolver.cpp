@@ -236,6 +236,48 @@ SequencerResolver::resolveDomainDecl(const std::string &name) {
   return nullptr;
 }
 
+std::shared_ptr<DeclarationNode> SequencerResolver::resolveTimerDomain(
+    const std::shared_ptr<DeclarationNode> &decl) {
+  ASTNode value = decl->getPropertyValue("timerDomain");
+  if (isMissingOrNone(value) && m_ctx.system) {
+    // This pass runs before properties get their defaults
+    for (const auto &import : m_ctx.system->getImportTrees()) {
+      for (const auto &node : import.second) {
+        if (!node || node->getNodeType() != AST::Declaration) {
+          continue;
+        }
+        auto type = std::static_pointer_cast<DeclarationNode>(node);
+        auto typeName = type->getPropertyValue("typeName");
+        if (type->getEntityType() != "type" || !typeName ||
+            typeName->getNodeType() != AST::String ||
+            std::static_pointer_cast<ValueNode>(typeName)->getStringValue() !=
+                decl->getEntityType()) {
+          continue;
+        }
+        auto properties = type->getPropertyValue("properties");
+        if (!properties) {
+          continue;
+        }
+        for (const auto &item : properties->getChildren()) {
+          if (!item || item->getNodeType() != AST::Declaration) {
+            continue;
+          }
+          auto property = std::static_pointer_cast<DeclarationNode>(item);
+          auto name = property->getPropertyValue("name");
+          if (name && name->getNodeType() == AST::String &&
+              std::static_pointer_cast<ValueNode>(name)->getStringValue() ==
+                  "timerDomain") {
+            value = property->getPropertyValue("default");
+          }
+        }
+      }
+    }
+  }
+  return isMissingOrNone(value)
+             ? nullptr
+             : resolveDomainDecl(ASTQuery::getNodeName(value));
+}
+
 ASTNode SequencerResolver::resolveDomainRateExpr(
     const std::shared_ptr<DeclarationNode> &domDecl,
     bool &isValidPositiveRate) {
@@ -671,14 +713,21 @@ void SequencerResolver::lowerSingleSequencer(
   }
 
   // Resolve domain
-  std::string domName = (backend == 1) ? "PlatformTimerDomain" : "RootDomain";
+  // domain: or, for the timer backend without one, timerDomain:, whose default
+  // the sequencer type declares; the root domain when neither gives one
+  const std::string rootDomain = ASTQuery::getRootDomainName(m_ctx.tree);
+  std::shared_ptr<DeclarationNode> timerDomain;
+  if (backend == 1) {
+    timerDomain = resolveTimerDomain(decl);
+  }
+  std::string domName = rootDomain;
+  std::shared_ptr<DeclarationNode> domDecl;
   if (auto domProp = decl->getPropertyValue("domain");
       !isMissingOrNone(domProp)) {
     domName = ASTQuery::getNodeName(domProp);
-  }
-  auto domDecl = resolveDomainDecl(domName);
-  if (!domDecl && backend == 1 && domName == "PlatformTimerDomain") {
-    domDecl = resolveDomainDecl("RootDomain");
+    domDecl = resolveDomainDecl(domName);
+  } else {
+    domDecl = timerDomain ? timerDomain : resolveDomainDecl(rootDomain);
   }
   if (!domDecl) {
     m_ctx.addError(LangError::UndeclaredSymbol, file, line, {domName});
@@ -692,8 +741,8 @@ void SequencerResolver::lowerSingleSequencer(
     bool validRate = false;
     rateExpr = resolveDomainRateExpr(domDecl, validRate);
     if (!validRate && backend == 1) {
-      if (auto timerDom = resolveDomainDecl("PlatformTimerDomain")) {
-        domDecl = timerDom;
+      if (timerDomain) {
+        domDecl = timerDomain;
         domName = domDecl->getName();
         rateExpr = resolveDomainRateExpr(domDecl, validRate);
       }

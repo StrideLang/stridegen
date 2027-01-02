@@ -396,8 +396,7 @@ CodeAnalysis::getStateStructInformation(const ScopeStack &scope,
       continue;
     }
     auto decl = std::static_pointer_cast<DeclarationNode>(node);
-    if (decl->getEntityType() != "_domainDefinition" &&
-        decl->getEntityType() != "gameDefinition") {
+    if (!ASTQuery::isDomain(decl)) {
       continue;
     }
     typeTree.nodes.emplace_back(TypeTree());
@@ -656,8 +655,7 @@ CodeAnalysis::TypeTree::getDomainRootTree(const std::string &domainName) {
       continue;
     }
     auto decl = std::static_pointer_cast<DeclarationNode>(childTree.instance);
-    if ((decl->getEntityType() == "_domainDefinition" ||
-         decl->getEntityType() == "gameDefinition") &&
+    if (ASTQuery::isDomain(decl) &&
         decl->getName() == domainName) {
       return &childTree;
     }

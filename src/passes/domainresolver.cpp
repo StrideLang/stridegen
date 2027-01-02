@@ -203,7 +203,7 @@ void DomainResolver::lowerEventDomains() {
   };
 
   auto templateDom = resolveDomainOrAlias("PlatformInterruptDomain");
-  auto rootDom = resolveDomainOrAlias("RootDomain");
+  auto rootDom = resolveDomainOrAlias(ASTQuery::getRootDomainName(m_ctx.tree));
   if (!templateDom) {
     templateDom = rootDom;
   }

@@ -231,6 +231,7 @@ void CodeResolver::process() {
   ConnectionAndDependencyAnalyzer connAnalyzer(*m_ctx);
 
   platformInit.processSystem();
+  ASTFunctions::markDomains(m_ctx->tree, m_ctx->system->getImportTrees());
   domainResolver.resolveDomainAliases();
   domainResolver.lowerEventDomains();
   sequencerResolver.lowerSequencers();
